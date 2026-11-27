@@ -25,6 +25,7 @@ from cms_variable_filters import (
     validate_variable_filters,
 )
 from utils.bgapi_utils import RETRYABLE_STARTUP_EXIT_CODE
+from utils.config_loader import load_effective_config
 
 
 # This is an executable application module, not a pytest test module.
@@ -37,11 +38,7 @@ RESULTS_DIR = REPO_ROOT / "artifacts" / "orchestrator"
 DEFAULT_RESULTS_LOG = RESULTS_DIR / "results.jsonl"
 TEST_RETRY_COUNT = 3
 CANCELLATION_EXIT_CODE = 130
-DUT_MODE_PROJECTS = {
-    "dcdc": "ncp_ble_dut_dcdc",
-    "no_dcdc": "ncp_ble_dut",
-}
-DUT_MODE_BY_PROJECT = {project: mode for mode, project in DUT_MODE_PROJECTS.items()}
+DUT_FIRMWARE_ROLES = ("dcdc", "no_dcdc")
 
 
 @dataclass(frozen=True)
@@ -53,8 +50,6 @@ class Job:
     cfg_arg: str
     mode: str
     partition: str
-    dut_slcp: str
-    tester_slcp: str
     board: str
     supply_v: float | int | str
     firmware_role: str = ""
@@ -198,10 +193,16 @@ def build_jobs(
     partition_filters: set[str],
     exact_config: str = "",
     cms_metadata_path: str = "",
+    firmware_source: dict | None = None,
     variable_filters: tuple[VariableFilter, ...] = (),
 ) -> list[Job]:
     cms_metadata = cms_execution_metadata(cms_metadata_path)
     cms_firmware = cms_metadata.get("firmware", {})
+    runtime_firmware = (
+        {}
+        if cms_metadata_path or firmware_source is not None
+        else load_effective_config(role="runtime").get("firmware", {})
+    )
     requested_selector = cms_metadata.get("request", {}).get("selector", {})
     requested_config_hash = str(requested_selector.get("config_hash", ""))
     measurement_identity = cms_metadata.get("identity", {})
@@ -239,12 +240,21 @@ def build_jobs(
                 if not matches_filters:
                     continue
 
-            firmware = config.get("firmware", {})
+            firmware = (
+                firmware_source
+                if firmware_source is not None
+                else cms_firmware
+                if cms_metadata_path
+                else runtime_firmware
+            )
             hw = config.get("hw", {})
-            dut_slcp = str(cms_firmware.get("dut_slcp") or firmware.get("dut_slcp", ""))
-            tester_slcp = str(cms_firmware.get("tester_slcp") or firmware.get("tester_slcp", ""))
-            firmware_role = dut_firmware_role(dut_slcp)
-            dut_variants = cms_firmware.get("dut_variants", {})
+            firmware_role = str(
+                config.get("test", {}).get("dcdc_mode")
+                or firmware.get("firmware_role", "")
+            ).strip().lower()
+            if firmware_role and firmware_role not in DUT_FIRMWARE_ROLES:
+                raise ValueError(f"unsupported firmware role: {firmware_role}")
+            dut_variants = firmware.get("dut_variants", {})
             variant_metadata = (
                 dut_variants.get(firmware_role, {})
                 if firmware_role and isinstance(dut_variants, dict)
@@ -271,79 +281,72 @@ def build_jobs(
                     cfg_arg=cfg_argument(config_path, config_dir),
                     mode=job_mode,
                     partition=partition,
-                    dut_slcp=dut_slcp,
-                    tester_slcp=tester_slcp,
-                    board=str(cms_firmware.get("board") or firmware.get("board", "")),
+                    board=str(firmware.get("board", "")),
                     supply_v=hw.get("supply_v", ""),
                     firmware_role=firmware_role,
                     dut_image=str(
-                        variant_metadata.get("image") or cms_firmware.get("dut_image", "")
+                        variant_metadata.get("image") or firmware.get("dut_image", "")
                     ),
-                    tester_image=str(cms_firmware.get("tester_image", "")),
+                    tester_image=str(firmware.get("tester_image", "")),
                     dut_image_sha256=str(
                         variant_metadata.get("sha256")
-                        or cms_firmware.get("dut_image_sha256", "")
+                        or firmware.get("dut_image_sha256", "")
                     ),
-                    tester_image_sha256=str(cms_firmware.get("tester_image_sha256", "")),
+                    tester_image_sha256=str(firmware.get("tester_image_sha256", "")),
                     cms_fw_metadata=cms_metadata_path,
                     config_hash=config_hash,
                     requested_config_hash=requested_config_hash,
                     measurement_id=str(measurement_identity.get("measurement_id", "")),
                     run_name=str(measurement_identity.get("run_name", "")),
                     measurement_created_at=str(measurement_identity.get("created_at", "")),
-                    variant=str(cms_firmware.get("variant", "")),
+                    variant=str(firmware.get("variant", "")),
                     variable_filters=variable_filters,
                 )
             )
     return sorted(jobs, key=job_sort_key)
 
 
-def dut_firmware_role(dut_slcp: str) -> str:
-    """Return the supported differential role for a DUT application path."""
-
-    filename = str(dut_slcp).replace("\\", "/").rsplit("/", 1)[-1]
-    project = filename.rsplit(".", 1)[0].lower()
-    return DUT_MODE_BY_PROJECT.get(project, "")
-
-
-def expand_default_dut_variants(jobs: list[Job]) -> list[Job]:
+def expand_default_dut_variants(
+    jobs: list[Job],
+    *,
+    firmware_variants: dict | None = None,
+) -> list[Job]:
     """Add one default BLE job for each supported DUT application mode."""
 
     expanded: list[Job] = []
     for job in jobs:
-        role = job.firmware_role or dut_firmware_role(job.dut_slcp)
-        if job.suite != "ble" or job.mode != "default" or role not in DUT_MODE_PROJECTS:
-            expanded.append(replace(job, firmware_role=role))
+        if job.suite != "ble" or job.mode != "default":
+            expanded.append(job)
             continue
 
-        dut_slcp = job.dut_slcp.replace("\\", "/")
-        dut_prefix = dut_slcp.rsplit("/", 1)[0] if "/" in dut_slcp else ""
-        cms_variants = {}
-        if job.cms_fw_metadata:
+        cms_variants = firmware_variants if firmware_variants is not None else {}
+        if firmware_variants is None and job.cms_fw_metadata:
             cms_variants = cms_firmware_metadata(job.cms_fw_metadata).get("dut_variants", {})
             if not isinstance(cms_variants, dict):
                 cms_variants = {}
-            missing_modes = [
-                mode
-                for mode in DUT_MODE_PROJECTS
-                if not isinstance(cms_variants.get(mode), dict)
-                or not cms_variants[mode].get("image")
-                or not cms_variants[mode].get("sha256")
-            ]
-            if missing_modes:
-                raise ValueError(
-                    "CMS firmware metadata is missing default DUT variant image/hash data: "
-                    + ", ".join(missing_modes)
-                )
-        for mode, project in DUT_MODE_PROJECTS.items():
-            variant_slcp = f"{dut_prefix}/{project}.slcp" if dut_prefix else f"{project}.slcp"
+        if not cms_variants:
+            expanded.append(job)
+            continue
+
+        missing_modes = [
+            mode
+            for mode in DUT_FIRMWARE_ROLES
+            if not isinstance(cms_variants.get(mode), dict)
+            or not cms_variants[mode].get("image")
+            or not cms_variants[mode].get("sha256")
+        ]
+        if missing_modes:
+            raise ValueError(
+                "firmware metadata is missing default DUT variant image/hash data: "
+                + ", ".join(missing_modes)
+            )
+        for mode in DUT_FIRMWARE_ROLES:
             variant_metadata = cms_variants.get(mode, {})
             if not isinstance(variant_metadata, dict):
                 variant_metadata = {}
             expanded.append(
                 replace(
                     job,
-                    dut_slcp=variant_slcp,
                     firmware_role=mode,
                     dut_image=str(variant_metadata.get("image") or job.dut_image),
                     dut_image_sha256=str(
@@ -403,8 +406,6 @@ def job_sort_key(job: Job):
         job.suite,
         job.firmware_role,
         job.feature,
-        job.dut_slcp,
-        job.tester_slcp,
         job.board,
         job.partition,
         voltage_sort_value(job.supply_v),
@@ -665,14 +666,12 @@ def load_job_plan(plan_path: Path, *, cms_metadata_path: str = "") -> list[Job]:
                 VariableFilter(name=str(item["name"]), value=str(item["value"]))
                 for item in record.get("variable_filters", [])
             )
-            dut_slcp = str(record["dut_slcp"])
             firmware_role = str(record.get("firmware_role", ""))
             sample_index = record.get("sample_index", 0)
             if type(sample_index) is not int or sample_index < 0:
                 raise ValueError("job sample_index must be a non-negative integer")
-            declared_role = dut_firmware_role(dut_slcp)
-            if firmware_role and declared_role and firmware_role != declared_role:
-                raise ValueError("job firmware_role does not match dut_slcp")
+            if firmware_role and firmware_role not in DUT_FIRMWARE_ROLES:
+                raise ValueError("job has an unsupported firmware_role")
             job = Job(
                 suite=str(record["suite"]),
                 feature=str(record["feature"]),
@@ -681,8 +680,6 @@ def load_job_plan(plan_path: Path, *, cms_metadata_path: str = "") -> list[Job]:
                 cfg_arg=str(record["cfg_arg"]),
                 mode=str(record["mode"]),
                 partition=str(record["partition"]),
-                dut_slcp=dut_slcp,
-                tester_slcp=str(record["tester_slcp"]),
                 board=str(record["board"]),
                 supply_v=record["supply_v"],
                 firmware_role=firmware_role,
@@ -788,12 +785,12 @@ def print_plan(jobs: list[Job], *, colors: ColorFormatter | None = None) -> None
     print(f"{colors.color('Planned jobs', 'heading')}: {len(jobs)}")
     last_group = None
     for index, job in enumerate(jobs, start=1):
-        group = (job.feature, job.dut_slcp, job.firmware_role, job.partition, job.supply_v)
+        group = (job.feature, job.firmware_role, job.partition, job.supply_v)
         if group != last_group:
             print(
-                f"\n{colors.color(f'[{job.feature}]', 'heading')} dut={job.dut_slcp or '-'} "
+                f"\n{colors.color(f'[{job.feature}]', 'heading')} "
                 f"role={job.firmware_role or '-'} "
-                f"tester={job.tester_slcp or '-'} board={job.board or '-'} "
+                f"board={job.board or '-'} "
                 f"partition={job.partition or '-'} v={job.supply_v}"
             )
             last_group = group

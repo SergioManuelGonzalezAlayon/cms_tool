@@ -74,10 +74,10 @@
                 "On",
                 "Off"
             ],
-            "config_path": "firmware.dut_slcp",
+            "config_path": "test.dcdc_mode",
             "options": {
-                "On": "apps/ncp_ble_dut_dcdc.slcp",
-                "Off": "apps/ncp_ble_dut.slcp"
+                "On": "dcdc",
+                "Off": "no_dcdc"
             }
         },
         {
@@ -90,7 +90,6 @@
                 "advertiser.phy",
                 "scanner.phy"
             ],
-
             "values": [
                 "1m",
                 "2m"

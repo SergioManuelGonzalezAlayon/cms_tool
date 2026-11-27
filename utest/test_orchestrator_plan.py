@@ -21,8 +21,7 @@ def _job(name: str) -> orchestrator.Job:
         cfg_arg=f"beacon/{name}.json",
         mode="default",
         partition="default",
-        dut_slcp="dut.slcp",
-        tester_slcp="tester.slcp",
+        firmware_role="dcdc",
         board="brd4187c",
         supply_v=3.0,
         config_hash=f"hash-{name}",
@@ -768,10 +767,10 @@ def test_build_jobs_variable_filters_use_declared_option_mappings(tmp_path, monk
                     {
                         "name": "dcdc",
                         "values": ["On", "Off"],
-                        "config_path": "firmware.dut_slcp",
+                        "config_path": "test.dcdc_mode",
                         "options": {
-                            "On": "apps/ncp_ble_dut_dcdc.slcp",
-                            "Off": "apps/ncp_ble_dut.slcp",
+                            "On": "dcdc",
+                            "Off": "no_dcdc",
                         },
                     }
                 ]
@@ -780,11 +779,11 @@ def test_build_jobs_variable_filters_use_declared_option_mappings(tmp_path, monk
         encoding="utf-8",
     )
     (feature_dir / "dcdc.json").write_text(
-        '{"firmware":{"dut_slcp":"apps/ncp_ble_dut_dcdc.slcp"}}\n',
+        '{"test":{"dcdc_mode":"dcdc"}}\n',
         encoding="utf-8",
     )
     (feature_dir / "no_dcdc.json").write_text(
-        '{"firmware":{"dut_slcp":"apps/ncp_ble_dut.slcp"}}\n',
+        '{"test":{"dcdc_mode":"no_dcdc"}}\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "CONFIG_ROOT", config_root)

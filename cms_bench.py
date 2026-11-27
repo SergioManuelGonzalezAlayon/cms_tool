@@ -68,6 +68,38 @@ JOULESCOPE_PROBE_TIMEOUT_S = 5.0
 JOULESCOPE_PROBE_CLEANUP_TIMEOUT_S = 1.0
 
 
+def _differential_firmware_source(firmware: Any) -> dict[str, Any]:
+    """Build planner firmware selection from CMS Client role metadata."""
+
+    variants = (firmware.version1, firmware.version2)
+    role_images_by_variant = []
+    for variant in variants:
+        roles = {item.role: item for item in variant.role_images}
+        required_roles = {"dut_dcdc", "dut_no_dcdc", "tester"}
+        missing_roles = required_roles - set(roles)
+        if missing_roles:
+            raise RuntimeError(
+                "CMS differential firmware is missing image roles: "
+                + ", ".join(sorted(missing_roles))
+            )
+        role_images_by_variant.append(roles)
+    selected_roles = role_images_by_variant[1]
+    return {
+        "firmware_role": "dcdc",
+        "board": firmware.version2.board,
+        "device": firmware.version2.device,
+        "tester_image": selected_roles["tester"].image.name,
+        "tester_image_sha256": selected_roles["tester"].image.sha256,
+        "dut_variants": {
+            mode: {
+                "image": selected_roles[role].image.name,
+                "sha256": selected_roles[role].image.sha256,
+            }
+            for mode, role in (("dcdc", "dut_dcdc"), ("no_dcdc", "dut_no_dcdc"))
+        },
+    }
+
+
 def _read_js_model() -> str:
     """Read the connected Joulescope model from the driver device paths."""
 
@@ -829,9 +861,9 @@ class CMSBench:
             CONFIG_ROOT,
             build_job_plan,
             build_jobs,
-            dut_firmware_role,
             expand_default_dut_variants,
         )
+        firmware_source = _differential_firmware_source(request.differential_firmware)
 
         feature = request.selector.feature.strip()
         if not feature:
@@ -860,12 +892,11 @@ class CMSBench:
                 feature_filters={feature},
                 partition_filters=set(),
                 exact_config="default",
+                firmware_source=firmware_source,
             )
             if len(jobs) != 1:
                 raise RuntimeError(f"CUSTOM config selected {len(jobs)} jobs; expected exactly one")
             config_data = request.selector.custom_config_data or {}
-            firmware_data = config_data.get("firmware", {})
-            dut_slcp = str(firmware_data.get("dut_slcp") or jobs[0].dut_slcp)
             snapshot_path = runtime_dir / "firmware" / "custom_config_snapshot.json"
             _write_custom_config_snapshot(snapshot_path, request.selector.custom_config_data)
             job = replace(
@@ -873,13 +904,11 @@ class CMSBench:
                 config_path=snapshot_path,
                 cfg_arg=str(snapshot_path.resolve()),
                 mode="one_factor",
-                dut_slcp=dut_slcp,
-                firmware_role=dut_firmware_role(dut_slcp),
                 supply_v=config_data.get("hw", {}).get("supply_v", ""),
                 config_hash=hashlib.sha256(snapshot_path.read_bytes()).hexdigest(),
             )
             if not job.firmware_role:
-                raise RuntimeError(f"CUSTOM config selects unsupported DUT application: {dut_slcp}")
+                raise RuntimeError("CUSTOM config has no supported CMS firmware role")
             plan_path = runtime_dir / "firmware" / "paired_default_plan.json"
             plan = build_job_plan([job])
             plan["scope"] = "feature_default"
@@ -900,25 +929,21 @@ class CMSBench:
             mode="default",
             feature_filters=feature_filters,
             partition_filters=set(),
+            firmware_source=firmware_source,
         )
         if not jobs:
             raise RuntimeError("differential selected zero jobs")
         plan_path = runtime_dir / "firmware" / "paired_default_plan.json"
-        jobs = expand_default_dut_variants(jobs)
+        jobs = expand_default_dut_variants(
+            jobs,
+            firmware_variants=firmware_source["dut_variants"],
+        )
         jobs = [
             replace(job, sample_index=sample_index)
             for job in jobs
             for sample_index in range(1, request.samples + 1)
         ]
         plan = build_job_plan(jobs)
-        for job_record in plan["jobs"]:
-            dut_project = Path(str(job_record["dut_slcp"])).stem
-            firmware_role = dut_firmware_role(str(job_record["dut_slcp"]))
-            if not firmware_role:
-                raise RuntimeError(
-                    f"differential job selects unsupported DUT application: {dut_project}"
-                )
-            job_record["firmware_role"] = firmware_role
         plan["scope"] = (
             "all_default_features"
             if feature == "all"
@@ -988,13 +1013,13 @@ class CMSBench:
         if differential is None:
             raise RuntimeError("differential variant activation requires version1 and version2 firmware")
         firmware = getattr(differential, variant)
-        role_images = {item.project_name: item for item in firmware.role_images}
-        required_projects = {"ncp_ble_dut_dcdc", "ncp_ble_dut", "ncp_ble_tester"}
-        missing_projects = required_projects - set(role_images)
-        if missing_projects:
+        role_images = {item.role: item for item in firmware.role_images}
+        required_roles = {"dut_dcdc", "dut_no_dcdc", "tester"}
+        missing_roles = required_roles - set(role_images)
+        if missing_roles:
             raise RuntimeError(
-                "differential firmware is missing required roles: "
-                + ", ".join(sorted(missing_projects))
+                "differential firmware is missing required image roles: "
+                + ", ".join(sorted(missing_roles))
             )
 
         result_root = campaign.result_root(variant)
@@ -1029,11 +1054,11 @@ class CMSBench:
 
         active_firmware = replace(
             firmware,
-            dut_img=role_images["ncp_ble_dut"].image,
-            tester_img=role_images["ncp_ble_tester"].image,
+            dut_img=role_images["dut_no_dcdc"].image,
+            tester_img=role_images["tester"].image,
             dut_variants={
-                "dcdc": role_images["ncp_ble_dut_dcdc"].image,
-                "no_dcdc": role_images["ncp_ble_dut"].image,
+                "dcdc": role_images["dut_dcdc"].image,
+                "no_dcdc": role_images["dut_no_dcdc"].image,
             },
         )
         active_request = replace(request, firmware=active_firmware)
@@ -1075,7 +1100,7 @@ class CMSBench:
             line = (
                 "CMS differential firmware selected: "
                 f"version={session.variant} role={role_image.role} "
-                f"project={role_image.project_name} image={active_image} "
+                f"image={active_image} "
                 f"sha256={observed_sha256} expected_sha256={role_image.image.sha256}"
             )
             session.event_stream.append_console("stdout", line + "\n")
@@ -1463,7 +1488,6 @@ def _prepare_pytest_runtime(
     """Prepare one run; active firmware/build data may live apart from evidence."""
 
     active_root = active_root or session.runtime_dir
-    build_root = active_root / "fw_build"
     if (
         _is_mutable_custom_config_name(session.request.selector.config)
         and session.job_plan_path is None
@@ -1472,46 +1496,45 @@ def _prepare_pytest_runtime(
             session.runtime_dir / "custom_config_snapshot.json",
             session.request.selector.custom_config_data,
         )
-    config_data = _campaign_firmware_config(session)
     selected_config = (
         _write_selected_config_evidence(session)
         if session.request.selector.feature != "all"
         else {}
     )
-    firmware = config_data.get("firmware", {})
-    tester_project = build_root / Path(str(firmware.get("tester_slcp", session.manifest.tester_img.name))).stem
-    dut_copied_images: dict[str, Path] = {}
-    if session.manifest.dut_variants:
-        dut_projects = {
-            "dcdc": build_root / "ncp_ble_dut_dcdc",
-            "no_dcdc": build_root / "ncp_ble_dut",
+    dut_image = active_root / session.manifest.dut_img.name
+    tester_image = active_root / session.manifest.tester_img.name
+    dut_variant_images = dict(session.manifest.dut_variants)
+    if not dut_variant_images:
+        role_names = {"dut_dcdc": "dcdc", "dut_no_dcdc": "no_dcdc"}
+        dut_variant_images = {
+            role_names[item.role]: item.image
+            for item in session.manifest.role_images
+            if item.role in role_names
         }
-        missing_variants = set(dut_projects) - set(session.manifest.dut_variants)
-        if missing_variants:
-            raise RuntimeError(
-                "staged firmware is missing DUT variants: "
-                + ", ".join(sorted(missing_variants))
-            )
-        for name, project in dut_projects.items():
-            image = session.manifest.dut_variants[name]
-            dut_copied_images[name] = _copy_image_to_project(
-                active_root / image.name,
-                project,
-            )
-    else:
-        dut_project = build_root / Path(
-            str(firmware.get("dut_slcp", session.manifest.dut_img.name))
-        ).stem
-        dut_copied_images["default"] = _copy_image_to_project(
-            active_root / session.manifest.dut_img.name,
-            dut_project,
-        )
-    tester_copied_image = _copy_image_to_project(
-        active_root / session.manifest.tester_img.name,
-        tester_project,
-    )
-    bootloader_copied_image = _copy_bootloader_image(session, build_root, active_root)
+    dut_variants = {
+        mode: {
+            "image": str(active_root / image.name),
+            "sha256": image.sha256 or _sha256_file(active_root / image.name),
+        }
+        for mode, image in dut_variant_images.items()
+    }
+    bootloader_image = _copy_bootloader_image(session, active_root)
     xapi_path = _verified_xapi_path(session, active_root)
+    dut_sha256 = (
+        session.manifest.dut_img.sha256
+        or session.manifest.dut_img_hash
+        or _sha256_file(dut_image)
+    )
+    tester_sha256 = (
+        session.manifest.tester_img.sha256
+        or session.manifest.tester_img_hash
+        or _sha256_file(tester_image)
+    )
+    firmware_role = (
+        "dcdc" if "dcdc" in dut_variant_images
+        else "no_dcdc" if "no_dcdc" in dut_variant_images
+        else ""
+    )
 
     metadata = {
         "identity": (
@@ -1536,7 +1559,6 @@ def _prepare_pytest_runtime(
         },
         "firmware": {
             "cms_bench_id": cms_bench_id,
-            "build_root": str(build_root),
             "provision_state_root": str(Path("artifacts") / "cmsd" / "provision_state"),
             "board": resources.board,
             "brev": resources.board_rev,
@@ -1556,35 +1578,18 @@ def _prepare_pytest_runtime(
             "sisdk_metadata": session.manifest.sisdk_metadata,
             "xapi_file_hash": session.manifest.xapi_file_hash,
             "variant": session.variant,
-            "dut_image": str(active_root / session.manifest.dut_img.name),
-            "tester_image": str(active_root / session.manifest.tester_img.name),
-            "dut_image_sha256": session.manifest.dut_img.sha256
-            or session.manifest.dut_img_hash
-            or _sha256_file(
-                dut_copied_images["dcdc"]
-                if "dcdc" in dut_copied_images
-                else dut_copied_images["default"]
-            ),
-            "tester_image_sha256": session.manifest.tester_img.sha256
-            or session.manifest.tester_img_hash
-            or _sha256_file(tester_copied_image),
-            "dut_variants": {
-                name: {
-                    "image": str(image),
-                    "sha256": session.manifest.dut_variants[name].sha256
-                    or _sha256_file(image),
-                }
-                for name, image in dut_copied_images.items()
-                if name in session.manifest.dut_variants
-            },
-            "dut_slcp": str(firmware.get("dut_slcp", "")),
-            "tester_slcp": str(firmware.get("tester_slcp", "")),
-            "bootloader_image": str(bootloader_copied_image) if bootloader_copied_image is not None else "",
+            "firmware_role": firmware_role,
+            "dut_image": str(dut_image),
+            "dut_image_sha256": dut_sha256,
+            "tester_image": str(tester_image),
+            "tester_image_sha256": tester_sha256,
+            "dut_variants": dut_variants,
+            "bootloader_image": str(bootloader_image) if bootloader_image is not None else "",
             "bootloader_image_sha256": (
                 session.manifest.bootloader_img.sha256
                 or session.manifest.bootloader_img_hash
-                or _sha256_file(bootloader_copied_image)
-            ) if session.manifest.bootloader_img is not None and bootloader_copied_image is not None else "",
+                or _sha256_file(bootloader_image)
+            ) if session.manifest.bootloader_img is not None and bootloader_image is not None else "",
         },
         "dut": {
             "serial_port": resources.dut_serial_port,
@@ -1612,7 +1617,6 @@ def _prepare_pytest_runtime(
             session.runtime_dir / "orchestrator_results.jsonl",
         )
     prepared = {
-        "build_root": build_root,
         "results_log": session.runtime_dir / "orchestrator_results.jsonl",
         "metadata_path": metadata_path,
         "artifact_since": time.time(),
@@ -1621,43 +1625,6 @@ def _prepare_pytest_runtime(
         prepared["selected_config_path"] = selected_config["snapshot_path"]
         prepared["selected_config_metadata_path"] = selected_config["metadata_path"]
     return prepared
-
-
-def _campaign_firmware_config(session: BenchSession) -> dict[str, Any]:
-    """Return firmware metadata shared by the selected one- or all-feature campaign."""
-
-    if session.request.selector.feature != "all":
-        return _load_requested_test_config(session)
-
-    config_root = Path("tests") / "configs" / session.request.selector.mode
-    config_paths = sorted(config_root.glob("*/default.json"))
-    if not config_paths:
-        raise RuntimeError(f"no feature default configs exist beneath {config_root}")
-    configs = []
-    for config_path in config_paths:
-        try:
-            config_data = json.loads(config_path.read_text(encoding="utf-8-sig"))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"test config is not valid JSON: {config_path}") from exc
-        if not isinstance(config_data, dict):
-            raise RuntimeError(f"test config must be a JSON object: {config_path}")
-        firmware = config_data.get("firmware", {})
-        if not isinstance(firmware, dict):
-            raise RuntimeError(f"test config firmware section must be an object: {config_path}")
-        configs.append((config_path, config_data))
-
-    firmware_projects = {
-        (
-            str(config_data["firmware"].get("dut_slcp", "")),
-            str(config_data["firmware"].get("tester_slcp", "")),
-        )
-        for _, config_data in configs
-    }
-    if len(firmware_projects) != 1:
-        raise RuntimeError(
-            "all-feature campaigns require identical DUT and tester firmware projects"
-        )
-    return configs[0][1]
 
 
 def _write_custom_config_snapshot(path: Path, config_data: Any) -> Path:
@@ -1681,7 +1648,6 @@ def _write_custom_config_job_plan(
         CONFIG_ROOT,
         build_job_plan,
         build_jobs,
-        dut_firmware_role,
     )
 
     feature = session.request.selector.feature
@@ -1696,16 +1662,12 @@ def _write_custom_config_job_plan(
     if len(jobs) != 1:
         raise RuntimeError(f"CUSTOM config selected {len(jobs)} jobs; expected exactly one")
     config_data = session.request.selector.custom_config_data or {}
-    firmware_data = config_data.get("firmware", {})
-    dut_slcp = str(firmware_data.get("dut_slcp") or jobs[0].dut_slcp)
     snapshot_path = session.runtime_dir / "custom_config_snapshot.json"
     job = replace(
         jobs[0],
         config_path=snapshot_path,
         cfg_arg=str(snapshot_path.resolve()),
         mode="one_factor",
-        dut_slcp=dut_slcp,
-        firmware_role=dut_firmware_role(dut_slcp),
         supply_v=config_data.get("hw", {}).get("supply_v", ""),
         config_hash=_sha256_text_file_lf_normalized(snapshot_path),
     )
@@ -1755,24 +1717,16 @@ def _verified_xapi_path(session: BenchSession, active_root: Path | None = None) 
     return cached_path
 
 
-def _copy_image_to_project(source: Path, project_dir: Path) -> Path:
-    if not source.exists():
-        raise RuntimeError(f"staged firmware image is missing: {source}")
-    destination = project_dir / "cmake_gcc" / "build" / "base" / source.name
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
-    return destination
-
-
 def _copy_bootloader_image(
     session: BenchSession,
-    build_root: Path,
     active_root: Path | None = None,
 ) -> Path | None:
     if session.manifest.bootloader_img is None:
         return None
     source = (active_root or session.runtime_dir) / session.manifest.bootloader_img.name
-    return _copy_image_to_project(source, build_root / "bootloader-uart-bgapi")
+    if not source.is_file():
+        raise RuntimeError(f"staged bootloader image is missing: {source}")
+    return source
 
 
 def _run_managed_process(

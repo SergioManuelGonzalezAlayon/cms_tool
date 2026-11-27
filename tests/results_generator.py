@@ -216,6 +216,9 @@ def _result_phy(test_name: str, advertiser: dict, scanner: dict, connection: dic
 
 
 def _dut_firmware_role(firmware: dict) -> str | None:
+    role = firmware.get("firmware_role")
+    if role in {"dcdc", "no_dcdc"}:
+        return role
     slcp_name = str(firmware.get("dut_slcp", "")).replace("\\", "/").rsplit("/", 1)[-1].lower()
     return {
         "ncp_ble_dut_dcdc.slcp": "dcdc",
@@ -224,6 +227,9 @@ def _dut_firmware_role(firmware: dict) -> str | None:
 
 
 def _upload_application_variant(firmware: dict) -> str:
+    role = _dut_firmware_role(firmware)
+    if role:
+        return "dcdc" if role == "dcdc" else "nodcdc"
     application_variants = {
         "ncp_ble_dut_dcdc.slcp": "dcdc",
         "ncp_ble_dut.slcp": "nodcdc",
@@ -595,6 +601,7 @@ def write_result_json(
     slcp_meta = _read_slcp_metadata(firmware.get("dut_slcp"))
     sdk_name = firmware.get("sisdk_name") or slcp_meta["sdk_name"]
     sdk_version = firmware.get("sisdk_version") or slcp_meta["sdk_version"]
+    chip_id = slcp_meta["chip_id"] or firmware.get("device") or firmware.get("part_number")
     mode, partition = _config_mode_and_partition(config_path)
     analyzer = (
         result_paths["analyzer"]
@@ -655,7 +662,7 @@ def write_result_json(
             "dataset_id": f"ble_{firmware.get('board', 'unknown')}_{campaign_id}",
             "dataset_name": f"ble_{firmware.get('board', 'unknown')}",
             "wireless_stack": "BLE",
-            "chip_id": slcp_meta["chip_id"],
+            "chip_id": chip_id,
             "board_id": firmware.get("board"),
             "board_revision": storage["board_revision"],
             "part_number": storage["part_number"],
@@ -677,9 +684,7 @@ def write_result_json(
             "capture_policy": capture_policy,
         },
         "firmware": {
-            "dut_slcp": firmware.get("dut_slcp"),
             "firmware_role": _dut_firmware_role(firmware),
-            "tester_slcp": firmware.get("tester_slcp"),
             "board": firmware.get("board"),
             "board_revision": storage["board_revision"],
             "brev": firmware.get("brev"),
@@ -695,7 +700,7 @@ def write_result_json(
             "dut_sdk_hash": firmware.get("sisdk_hash"),
             "sisdk_metadata": firmware.get("sisdk_metadata", {"status": "unavailable", "reason": "metadata missing"}),
             "dut_xapi_sha256": firmware.get("xapi_file_hash"),
-            "dut_chip_id": slcp_meta["chip_id"],
+            "dut_chip_id": chip_id,
             "tester_sdk_name": None,
             "tester_sdk_version": None,
             "tester_chip_id": None,

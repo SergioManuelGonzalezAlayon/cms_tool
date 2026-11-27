@@ -1,19 +1,30 @@
 import base64
 import hashlib
 import json
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from cms_protocol import (
+    Artifacts,
     DifferentialFirmwareData,
     FirmwareData,
     FirmwareImage,
     FirmwareRoleImage,
+    MeasurementResult,
+    MeasurementState,
     MeasurementRequest,
+    ResultType,
     SuiteSelector,
 )
-from cmsd import CMSDaemon, DaemonConfig, _write_differential_firmware_payloads
+from cmsd import (
+    CMSDaemon,
+    DaemonConfig,
+    _write_differential_firmware_payloads,
+)
 
 
 def _image(name: str, content: bytes) -> tuple[FirmwareImage, str]:
@@ -28,20 +39,28 @@ def _request_and_payloads() -> tuple[MeasurementRequest, dict[str, str]]:
     payloads: dict[str, str] = {}
 
     def variant(name: str) -> FirmwareData:
-        dut, dut_payload = _image(f"{name}__dut.s37", f"{name}-dut".encode())
+        dut_dcdc, dut_dcdc_payload = _image(
+            f"{name}__dut_dcdc.s37", f"{name}-dut-dcdc".encode()
+        )
+        dut_no_dcdc, dut_no_dcdc_payload = _image(
+            f"{name}__dut_no_dcdc.s37", f"{name}-dut-no-dcdc".encode()
+        )
         tester, tester_payload = _image(f"{name}__tester.s37", f"{name}-tester".encode())
         xapi, xapi_payload = _image(f"{name}__sl_bt.xapi", f"{name}-xapi".encode())
-        payloads[f"differential_firmware.{name}.role_images.ncp_ble_dut_dcdc"] = dut_payload
+        payloads[f"differential_firmware.{name}.role_images.ncp_ble_dut_dcdc"] = dut_dcdc_payload
+        payloads[f"differential_firmware.{name}.role_images.ncp_ble_dut"] = dut_no_dcdc_payload
         payloads[f"differential_firmware.{name}.role_images.ncp_ble_tester"] = tester_payload
         payloads[f"differential_firmware.{name}.xapi_file"] = xapi_payload
         return FirmwareData(
-            dut_img=dut,
+            dut_img=dut_dcdc,
             tester_img=tester,
+            dut_variants={"dcdc": dut_dcdc, "no_dcdc": dut_no_dcdc},
             xapi_file=xapi,
             sisdk_version=f"{name}-sdk",
             sisdk_hash=f"{name}-hash",
             role_images=(
-                FirmwareRoleImage("dut", "ncp_ble_dut_dcdc", dut),
+                FirmwareRoleImage("dut_dcdc", "ncp_ble_dut_dcdc", dut_dcdc),
+                FirmwareRoleImage("dut_no_dcdc", "ncp_ble_dut", dut_no_dcdc),
                 FirmwareRoleImage("tester", "ncp_ble_tester", tester),
             ),
         )
@@ -69,7 +88,9 @@ def test_differential_payloads_stage_atomically_in_isolated_variant_directories(
     _write_differential_firmware_payloads(request, runtime_dir, payloads)
 
     root = runtime_dir / "firmware"
-    assert (root / "version2" / "roles" / "dut" / "ncp_ble_dut_dcdc" / "version2__dut.s37").read_bytes() == b"version2-dut"
+    assert (
+        root / "version2" / "roles" / "dut_dcdc" / "ncp_ble_dut_dcdc" / "version2__dut_dcdc.s37"
+    ).read_bytes() == b"version2-dut-dcdc"
     assert (root / "version1" / "roles" / "tester" / "ncp_ble_tester" / "version1__tester.s37").read_bytes() == b"version1-tester"
     assert (root / "version2" / "xapi" / "version2__sl_bt.xapi").read_bytes() == b"version2-xapi"
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -309,3 +330,123 @@ def test_diff_test_rejects_when_no_current_differential_stage_exists(tmp_path: P
 
     assert result.state.value == "failed"
     assert "SEND_FW --diff" in result.message
+
+
+def test_completed_diff_campaign_retains_staged_firmware_for_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request, payloads = _request_and_payloads()
+    daemon = CMSDaemon(
+        DaemonConfig(
+            runtime_root=tmp_path / "runtime-root",
+            artifacts_root=tmp_path / "artifacts",
+            bench_config=tmp_path / "bench.json",
+        )
+    )
+    staged_dir = daemon.create_runtime_workspace(request.request_id)
+    _write_differential_firmware_payloads(request, staged_dir, payloads)
+    daemon._retain_staged_differential_firmware(request, staged_dir)
+    staging = daemon.get_current_differential_firmware()
+    assert staging is not None
+
+    run_request = MeasurementRequest(
+        request_id="diff-run-001",
+        selector=request.selector,
+        firmware=request.firmware,
+        differential_firmware=request.differential_firmware,
+    )
+    runtime_dir = daemon.create_runtime_workspace(run_request.request_id)
+    daemon.measurements[run_request.request_id] = MeasurementResult(
+        measurement_id=run_request.request_id,
+        state=MeasurementState.ACCEPTED,
+        started_at=datetime.now(timezone.utc),
+    )
+    daemon.cancellation_events[run_request.request_id] = threading.Event()
+
+    artifact = Artifacts(name="test-artifact", result_type=ResultType.DIAGNOSTIC)
+    monkeypatch.setattr(daemon, "_update_measurement", lambda *args, **kwargs: None)
+    monkeypatch.setattr(daemon, "_update_differential_status", lambda *args, **kwargs: None)
+    monkeypatch.setattr(daemon, "_raise_if_cancelled", lambda *args, **kwargs: None)
+    monkeypatch.setattr(daemon, "_verify_measurement_process_groups", lambda *args, **kwargs: None)
+    monkeypatch.setattr(daemon, "retain_differential_plan_artifact", lambda *args: artifact)
+    monkeypatch.setattr(daemon, "retain_differential_comparison_inputs", lambda *args: artifact)
+    monkeypatch.setattr(daemon, "retain_differential_firmware_evidence", lambda *args: [])
+    monkeypatch.setattr(daemon, "retain_differential_pass_records", lambda *args: artifact)
+    monkeypatch.setattr(daemon, "differential_result_artifacts", lambda *args: [])
+    monkeypatch.setattr(daemon, "publish_results", lambda result: result)
+    monkeypatch.setattr(
+        "cmsd._differential_pass_record",
+        lambda variant, result, session_runtime_dir: {
+            "variant": variant,
+            "state": MeasurementState.PASSED.value,
+            "phase": "pytest",
+            "message": "",
+            "current_test": "",
+            "pytest_launched": True,
+        },
+    )
+
+    class FakeBench:
+        state = None
+
+        def validate_differential_firmware(self, request, firmware_root) -> None:
+            return None
+
+        def activate_differential_variant(self, request, campaign, variant, *, cancel_event):
+            return SimpleNamespace(
+                runtime_dir=campaign.result_root(variant),
+                console_relay=None,
+            )
+
+        def report_differential_firmware_selection(self, session) -> None:
+            return None
+
+        def measurement_run(self, session, *, active_root):
+            return MeasurementResult(
+                measurement_id=f"{session.runtime_dir.name}-pass",
+                state=MeasurementState.PASSED,
+            )
+
+        def record_differential_campaign_order(self, campaign_runtime_dir):
+            return campaign_runtime_dir / "differential_campaign.json"
+
+        def build_differential_plan(self, request, firmware_root):
+            return None
+
+    daemon.bench = FakeBench()
+
+    result = daemon._execute_differential_measurement(
+        run_request,
+        runtime_dir,
+        staging,
+    )
+
+    assert result.state is MeasurementState.PASSED
+    assert daemon.get_current_differential_firmware() is staging
+    assert staged_dir.is_dir()
+    assert (
+        staged_dir
+        / "firmware"
+        / "version1"
+        / "roles"
+        / "dut_dcdc"
+        / "ncp_ble_dut_dcdc"
+        / "version1__dut_dcdc.s37"
+    ).is_file()
+
+    captured: dict[str, object] = {}
+
+    class ImmediateThread:
+        def __init__(self, *, target, args, kwargs, daemon):
+            captured["kwargs"] = kwargs
+
+        def start(self) -> None:
+            return None
+
+    monkeypatch.setattr("cmsd.threading.Thread", ImmediateThread)
+    next_result = daemon.start_staged_test(mode="diff", feature="beacon")
+
+    assert next_result.state is MeasurementState.ACCEPTED
+    assert captured["kwargs"]["differential_staging"] is staging
+    assert captured["kwargs"]["staged_runtime_dir"] == staged_dir

@@ -1863,8 +1863,8 @@ def _validate_differential_sample_sets(
     if not isinstance(jobs, list) or not jobs:
         raise DifferentialPairingError("sampled paired plan must contain jobs")
 
-    expected: dict[tuple[str, str, str, str, str], dict[int, tuple[str, str, str, float | None]]] = {}
-    metadata_by_identity: dict[tuple[str, str, str, str, str], tuple[str, str, str, float | None]] = {}
+    expected: dict[tuple[str, str, str, str, str], dict[int, tuple[str, str, float | None]]] = {}
+    metadata_by_identity: dict[tuple[str, str, str, str, str], tuple[str, str, float | None]] = {}
     role_sets: dict[tuple[str, str, str, str], set[str]] = {}
     for index, job in enumerate(jobs, start=1):
         source = f"paired plan job {index}"
@@ -1874,9 +1874,6 @@ def _validate_differential_sample_sets(
         role = identity[4]
         if role not in {"dcdc", "no_dcdc"}:
             raise DifferentialPairingError(f"{source} has unsupported firmware role: {role}")
-        dut_slcp = _required_text(job, "dut_slcp", source=source)
-        if _firmware_role_from_slcp(dut_slcp, source=source) != role:
-            raise DifferentialPairingError(f"{source} firmware role does not match its DUT application")
         sample_index = job.get("sample_index")
         if type(sample_index) is not int or not 1 <= sample_index <= sample_count:
             raise DifferentialPairingError(
@@ -1897,7 +1894,6 @@ def _validate_differential_sample_sets(
         metadata = (
             _text_or_empty(job, "partition", source=source),
             _text_or_empty(job, "board", source=source),
-            dut_slcp,
             planned_supply,
         )
         previous_metadata = metadata_by_identity.setdefault(identity, metadata)
@@ -1947,11 +1943,9 @@ def _validate_differential_sample_sets(
             test_run = _required_object(payload, "test_run", source=str(path))
             dataset = _required_object(payload, "dataset", source=str(path))
             firmware = _required_object(payload, "firmware", source=str(path))
-            dut_slcp = _required_text(firmware, "dut_slcp", source=str(path))
-            role = _firmware_role_from_slcp(dut_slcp, source=str(path))
-            declared_role = firmware.get("firmware_role")
-            if declared_role is not None and declared_role != role:
-                raise DifferentialPairingError(f"{path} firmware role does not match its DUT application")
+            role = _required_text(firmware, "firmware_role", source=str(path))
+            if role not in {"dcdc", "no_dcdc"}:
+                raise DifferentialPairingError(f"{path} has an unsupported firmware role: {role}")
             identity = (*result_key, role)
             planned_metadata = metadata_by_identity.get(identity)
             if planned_metadata is None:
@@ -1966,7 +1960,7 @@ def _validate_differential_sample_sets(
                 )
             samples_for_identity.add(sample_index)
 
-            partition, planned_board, _, planned_supply = planned_metadata
+            partition, planned_board, planned_supply = planned_metadata
             raw_partition = dataset.get("partition")
             if raw_partition is not None:
                 observed_partition = _text_or_empty(dataset, "partition", source=str(path))
@@ -2037,16 +2031,6 @@ def _load_firmware_roles(
             raise DifferentialPairingError(
                 f"paired plan job {index} has unsupported firmware role: {role}"
             )
-        dut_slcp_value = job.get("dut_slcp", "")
-        if not isinstance(dut_slcp_value, str):
-            raise DifferentialPairingError(
-                f"paired plan job {index} has no string 'dut_slcp' field"
-            )
-        dut_slcp = dut_slcp_value.strip()
-        if dut_slcp and _firmware_role_from_slcp(dut_slcp, source=f"paired plan job {index}") != role:
-            raise DifferentialPairingError(
-                f"paired plan job {index} firmware role does not match its DUT application"
-            )
         if "samples" in plan:
             sample_index = job.get("sample_index")
             if type(sample_index) is not int or sample_index < 1:
@@ -2090,39 +2074,26 @@ def _load_variant_results(
         ):
             raise DifferentialPairingError(f"{path} has an unexpected or missing sample_index")
         firmware = _required_object(payload, "firmware", source=str(path))
-        dut_slcp = (
-            _text_or_empty(firmware, "dut_slcp", source=str(path))
-            if "dut_slcp" in firmware
-            else ""
-        )
-        if dut_slcp:
-            role = _firmware_role_from_slcp(dut_slcp, source=str(path))
-            declared_role = firmware.get("firmware_role")
-            if declared_role is not None and declared_role != role:
+        declared_role = firmware.get("firmware_role")
+        if declared_role is not None:
+            if declared_role not in {"dcdc", "no_dcdc"}:
                 raise DifferentialPairingError(
-                    f"{path} firmware role does not match its DUT application"
+                    f"{path} has an unsupported firmware role: {declared_role}"
                 )
+            role = declared_role
         else:
-            declared_role = firmware.get("firmware_role")
-            if declared_role is not None:
-                if declared_role not in {"dcdc", "no_dcdc"}:
-                    raise DifferentialPairingError(
-                        f"{path} has an unsupported firmware role: {declared_role}"
-                    )
-                role = declared_role
-            else:
-                candidates = [
-                    key
-                    for key in roles
-                    if key[:4] == result_key
-                    and (sample_count is None or key[-1] == sample_index)
-                ]
-                candidate_roles = {key[4] for key in candidates}
-                if len(candidate_roles) != 1:
-                    raise DifferentialPairingError(
-                        f"{path} is missing DUT application identity for a multi-role paired plan"
-                    )
-                role = next(iter(candidate_roles))
+            candidates = [
+                key
+                for key in roles
+                if key[:4] == result_key
+                and (sample_count is None or key[-1] == sample_index)
+            ]
+            candidate_roles = {key[4] for key in candidates}
+            if len(candidate_roles) != 1:
+                raise DifferentialPairingError(
+                    f"{path} is missing firmware role for a multi-role paired plan"
+                )
+            role = next(iter(candidate_roles))
         planned_key = (
             (*result_key, role, sample_index)
             if sample_count is not None
@@ -2204,18 +2175,6 @@ def _plan_result_key(
         _required_text(job, "config_hash", source=source),
         _required_text(job, "mode", source=source),
         _required_text(job, "firmware_role", source=source),
-    )
-
-
-def _firmware_role_from_slcp(value: str, *, source: str) -> str:
-    filename = value.replace("\\", "/").rsplit("/", 1)[-1]
-    project = filename.rsplit(".", 1)[0].lower()
-    if project == "ncp_ble_dut_dcdc":
-        return "dcdc"
-    if project == "ncp_ble_dut":
-        return "no_dcdc"
-    raise DifferentialPairingError(
-        f"{source} uses unsupported DUT application: {value}"
     )
 
 

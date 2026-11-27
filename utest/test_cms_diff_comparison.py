@@ -96,10 +96,6 @@ def _write_sampled_plan(
     roles: tuple[str, ...] = ("dcdc", "no_dcdc"),
 ) -> None:
     jobs = []
-    dut_projects = {
-        "dcdc": "ncp_ble_dut_dcdc",
-        "no_dcdc": "ncp_ble_dut",
-    }
     for role in roles:
         for sample_index in range(1, samples + 1):
             jobs.append(
@@ -111,7 +107,6 @@ def _write_sampled_plan(
                     "mode": "default",
                     "board": "brd4182a",
                     "supply_v": 3.3,
-                    "dut_slcp": f"apps/{dut_projects[role]}/{dut_projects[role]}.slcp",
                     "firmware_role": role,
                     "sample_index": sample_index,
                 }
@@ -138,7 +133,6 @@ def _write_sampled_result(
     sdk_version: str | None = None,
     filename: str | None = None,
 ) -> Path:
-    dut_project = "ncp_ble_dut_dcdc" if role == "dcdc" else "ncp_ble_dut"
     sdk_version = sdk_version or ("2025.12.0" if variant == "version1" else "2026.6.0")
     path = root / (filename or f"{role}_sample_{sample_index:03d}.json")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,7 +161,6 @@ def _write_sampled_result(
                 "firmware": {
                     "board": "brd4182a",
                     "device": "EFR32MG22",
-                    "dut_slcp": f"apps/{dut_project}/{dut_project}.slcp",
                     "firmware_role": role,
                     "variant": variant,
                     "dut_sdk_version": sdk_version,

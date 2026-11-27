@@ -38,7 +38,7 @@
             "name": "supply_voltage",
             "label": "Supply voltage",
             "control": "hardware",
-            "default": "3.0 V",
+            "default": "3.3 V",
             "file_token": "vdd",
             "values": [
                 "1.8 V",
@@ -74,10 +74,10 @@
                 "On",
                 "Off"
             ],
-            "config_path": "firmware.dut_slcp",
+            "config_path": "test.dcdc_mode",
             "options": {
-                "On": "apps/ncp_ble_dut_dcdc.slcp",
-                "Off": "apps/ncp_ble_dut.slcp"
+                "On": "dcdc",
+                "Off": "no_dcdc"
             }
         },
         {

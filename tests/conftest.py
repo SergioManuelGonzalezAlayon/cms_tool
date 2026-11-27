@@ -11,7 +11,7 @@ import pytest
 from joulescope_interface import write_joulescope_artifacts
 from results_generator import ResultGenerator
 from serial import Serial, SerialException
-from utils.config_loader import effective_dev_config
+from utils.config_loader import effective_dev_config, load_test_config
 from utils.wpk import setDebugMode
 
 log = logging.getLogger(__name__)
@@ -134,7 +134,7 @@ def Config(request: pytest.FixtureRequest) -> dict:
             f"(within {cfg_path.parent})."
         )
 
-    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    cfg_data = load_test_config(cfg_path)
     dev_cfg = _effective_dev_config(request)
     dev_bench = dev_cfg.get("bench", {})
     dev_fw = dev_cfg.get("firmware", {})
@@ -146,13 +146,8 @@ def Config(request: pytest.FixtureRequest) -> dict:
             bench[key] = value
     cfg_data["bench"] = bench
 
-    fw = dict(cfg_data.get("firmware", {}))
-    dut_role = request.config.getoption("--cms-dut-role")
-    if dut_role:
-        current_dut_slcp = Path(str(fw.get("dut_slcp") or "apps/ncp_ble_dut_dcdc.slcp"))
-        fw["dut_slcp"] = str(
-            current_dut_slcp.with_name(f"{DUT_ROLE_PROJECTS[dut_role]}.slcp")
-        )
+    is_cms_run = bool(request.config.getoption("--cms-fw-metadata"))
+    fw = {}
 
     for key in ("board", "brev", "device"):
         value = dev_fw.get(key)
@@ -162,6 +157,12 @@ def Config(request: pytest.FixtureRequest) -> dict:
     for key in (
         "board_rev",
         "board_revision",
+        "dut_image",
+        "dut_image_sha256",
+        "tester_image",
+        "tester_image_sha256",
+        "firmware_role",
+        "dut_variants",
         "cms_bench_id",
         "part_number",
         "serial_number",
@@ -179,6 +180,24 @@ def Config(request: pytest.FixtureRequest) -> dict:
         value = dev_fw.get(key)
         if value:
             fw[key] = value
+
+    dut_role = request.config.getoption("--cms-dut-role")
+    if dut_role:
+        variant = (fw.get("dut_variants") or {}).get(dut_role, {})
+        selected_image = variant.get("image") if isinstance(variant, dict) else None
+        if selected_image:
+            fw["dut_image"] = str(selected_image)
+            fw["dut_image_sha256"] = str(variant.get("sha256") or "")
+        elif is_cms_run:
+            pytest.fail(f"CMS firmware metadata is missing the {dut_role} DUT image.")
+        else:
+            current_dut_slcp = Path(
+                str(fw.get("dut_slcp") or "apps/ncp_ble_dut_dcdc.slcp")
+            )
+            fw["dut_slcp"] = str(
+                current_dut_slcp.with_name(f"{DUT_ROLE_PROJECTS[dut_role]}.slcp")
+            )
+        fw["firmware_role"] = dut_role
 
     cfg_data["firmware"] = fw
     return cfg_data
@@ -366,14 +385,27 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _image_metadata(image: Path, *, slcp: Path, board: str, project_name: str, probe_sn: str) -> dict:
+def _image_metadata(
+    image: Path,
+    *,
+    board: str,
+    probe_sn: str,
+    expected_sha256: str = "",
+) -> dict:
+    if not image.is_file():
+        pytest.fail(f"Firmware image does not exist: {image}")
+    actual_sha256 = _file_sha256(image)
+    if expected_sha256 and actual_sha256.lower() != expected_sha256.lower():
+        pytest.fail(
+            f"Firmware image hash mismatch for {image}: "
+            f"expected={expected_sha256} actual={actual_sha256}"
+        )
     return {
-        "project_name": project_name,
-        "slcp": str(slcp),
+        "image_name": image.name,
         "board": board,
         "probe_sn": probe_sn,
         "image": str(image),
-        "sha256": _file_sha256(image),
+        "sha256": actual_sha256,
         "size": image.stat().st_size,
     }
 
@@ -497,14 +529,13 @@ def _write_sent_provision_state(
 def _same_image(current: dict, previous: dict | None) -> bool:
     if not previous:
         return False
-    keys = ("project_name", "slcp", "board", "probe_sn", "sha256")
+    keys = ("board", "probe_sn", "sha256")
     return all(current.get(key) == previous.get(key) for key in keys)
 
 
 def _bootloader_metadata(image: Path, *, board: str, probe_sn: str, expected_sha256: str = "") -> dict:
     return {
-        "project_name": "bootloader-uart-bgapi",
-        "slcp": "",
+        "image_name": image.name,
         "board": board,
         "probe_sn": probe_sn,
         "image": str(image),
@@ -607,26 +638,23 @@ def ProvisionFirmware(request: pytest.FixtureRequest) -> None:
 
     config = request.getfixturevalue("Config")
     fw = config.get("firmware", {})
+    is_cms_run = bool(request.config.getoption("--cms-fw-metadata"))
 
     dev_cfg = _effective_dev_config(request)
     dut_serial_port = dev_cfg.get("dut", {}).get("serial_port", {})
     tester_serial_port = dev_cfg.get("tester", {}).get("serial_port", {})
-    required = (
-        "dut_slcp",
-        "tester_slcp",
-    )
+    required = ("dut_image", "tester_image") if is_cms_run else ("dut_slcp", "tester_slcp")
     missing = [key for key in required if key not in fw]
     if missing:
-        pytest.fail("Missing 'firmware' fields in test config: " + ", ".join(missing))
+        pytest.fail("Missing active firmware metadata fields: " + ", ".join(missing))
 
-    dev_cfg = _effective_dev_config(request)
     build_root_str = fw.get("build_root") or dev_cfg.get("firmware", {}).get("build_root")
-    if not build_root_str:
+    if not build_root_str and not is_cms_run:
         pytest.fail(
             "Missing build root. Set dev_config.json firmware.build_root "
             "or provide firmware.build_root in test config."
         )
-    build_root = Path(build_root_str)
+    build_root = Path(build_root_str) if build_root_str else Path("artifacts/cmsd/provision_state")
     state_root = _provision_state_root(build_root, dev_cfg)
     dut_probe_sn = fw.get("dut_probe_sn") or dev_cfg.get("dut", {}).get("probe_sn")
     tester_probe_sn = fw.get("tester_probe_sn") or dev_cfg.get("tester", {}).get("probe_sn")
@@ -676,26 +704,32 @@ def ProvisionFirmware(request: pytest.FixtureRequest) -> None:
     previous_dut_bootloader_image = previous_dut_bootloader_flashed
     previous_tester_bootloader_image = previous_tester_bootloader_flashed
 
-    dut_slcp = Path(fw["dut_slcp"])
-    tester_slcp = Path(fw["tester_slcp"])
-    dut_project = _firmware_project_name(dut_slcp)
-    tester_project = _firmware_project_name(tester_slcp)
-    dut_image = _find_prebuilt_image(build_root, slcp=dut_slcp, project_name=dut_project)
-    tester_image = _find_prebuilt_image(build_root, slcp=tester_slcp, project_name=tester_project)
+    if is_cms_run:
+        dut_image = Path(str(fw["dut_image"]))
+        tester_image = Path(str(fw["tester_image"]))
+        dut_image_sha256 = str(fw.get("dut_image_sha256") or "")
+        tester_image_sha256 = str(fw.get("tester_image_sha256") or "")
+    else:
+        dut_slcp = Path(fw["dut_slcp"])
+        tester_slcp = Path(fw["tester_slcp"])
+        dut_project = _firmware_project_name(dut_slcp)
+        tester_project = _firmware_project_name(tester_slcp)
+        dut_image = _find_prebuilt_image(build_root, slcp=dut_slcp, project_name=dut_project)
+        tester_image = _find_prebuilt_image(build_root, slcp=tester_slcp, project_name=tester_project)
+        dut_image_sha256 = ""
+        tester_image_sha256 = ""
 
     dut_required = _image_metadata(
         dut_image,
-        slcp=dut_slcp,
         board=fw["board"],
-        project_name=dut_project,
         probe_sn=dut_probe_sn,
+        expected_sha256=dut_image_sha256,
     )
     tester_required = _image_metadata(
         tester_image,
-        slcp=tester_slcp,
         board=fw["board"],
-        project_name=tester_project,
         probe_sn=tester_probe_sn,
+        expected_sha256=tester_image_sha256,
     )
     bootloader_image_value = str(fw.get("bootloader_image") or "").strip()
     bootloader_image = Path(bootloader_image_value) if bootloader_image_value else None

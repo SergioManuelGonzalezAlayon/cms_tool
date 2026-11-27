@@ -12,12 +12,7 @@
         "window": 20,
         "phy": "1m"
     },
-    "firmware": {
-        "dut_slcp": "apps/ncp_ble_dut_dcdc.slcp",
-        "tester_slcp": "apps/ncp_ble_tester.slcp",
-        "board": "brd4182a"
-    },
     "hw": {
-        "supply_v": 3.0
+        "supply_v": 3.3
     }
 }

@@ -200,6 +200,10 @@ def pawr_interval_units_from_ms(milliseconds) -> int:
     return units
 
 
+def pawr_interval_ms_from_units(units: int) -> Decimal:
+    return ms_from_bgapi_units(units, PAWR_INTERVAL_UNIT_MS)
+
+
 def start_pawr_advertising(dev, advertising_set: int, config: PAWRConfig, *, flags=0):
     """Start PAwR using its configured periodic interval and BGAPI units."""
     interval = pawr_interval_units_from_ms(config.interval)
@@ -222,6 +226,10 @@ def connection_ms_from_units(units: int) -> Decimal:
 
 def advertising_duration_units_from_ms(milliseconds: int | float | Decimal) -> int:
     return int((_decimal_ms(milliseconds) / ADV_DURATION_UNIT_MS).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def advertising_duration_ms_from_units(units: int) -> Decimal:
+    return ms_from_bgapi_units(units, ADV_DURATION_UNIT_MS)
 
 
 def advertising_tx_power_from_dbm(value: int | float | Decimal) -> int:

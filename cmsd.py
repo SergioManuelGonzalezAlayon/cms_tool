@@ -1682,13 +1682,6 @@ class CMSDaemon:
             result_type=ResultType.CAMPAIGN,
         )
 
-    def _release_consumed_differential_stage(self, staging: StagedDifferentialFirmware) -> None:
-        """Release a consumed stage only after completed-run evidence is published."""
-
-        if self.current_differential_firmware is staging:
-            self.current_differential_firmware = None
-            self._release_staging_workspace(staging.runtime_dir)
-
     def retain_differential_pass_records(
         self,
         request: MeasurementRequest,
@@ -2471,7 +2464,6 @@ class CMSDaemon:
                     part for part in (result.message, str(cleanup_exc)) if part
                 )
         published = self.publish_results(result)
-        self._release_consumed_differential_stage(staging)
         return published
 
     def create_app(self) -> Any:
