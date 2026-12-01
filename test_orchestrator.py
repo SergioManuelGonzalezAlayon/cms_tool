@@ -210,6 +210,10 @@ def build_jobs(
     for parameter_file in discover_parameter_files(targets):
         config_dir = parameter_file.parent
         suite, feature, nodeid = infer_nodeid(config_dir)
+        # Firmware smoke validates BGAPI startup but does not produce measurements.
+        # Run it only when the caller explicitly selects the feature.
+        if feature == "firmware_smoke" and feature not in feature_filters:
+            continue
         if feature_filters and feature not in feature_filters:
             continue
 
@@ -683,6 +687,10 @@ def load_job_plan(plan_path: Path, *, cms_metadata_path: str = "") -> list[Job]:
                 board=str(record["board"]),
                 supply_v=record["supply_v"],
                 firmware_role=firmware_role,
+                dut_image=str(record.get("dut_image", "")),
+                tester_image=str(record.get("tester_image", "")),
+                dut_image_sha256=str(record.get("dut_image_sha256", "")),
+                tester_image_sha256=str(record.get("tester_image_sha256", "")),
                 cms_fw_metadata=cms_metadata_path,
                 config_hash=str(record["config_hash"]),
                 requested_config_hash=str(record.get("requested_config_hash", "")),

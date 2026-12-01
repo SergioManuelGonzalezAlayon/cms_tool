@@ -1610,6 +1610,19 @@ class CMSDaemon:
 
         return self.current_differential_firmware
 
+    def _release_consumed_differential_stage(
+        self,
+        stage: StagedDifferentialFirmware,
+    ) -> None:
+        """Release a completed stage without clearing a replacement stage."""
+
+        current_stage = self.current_differential_firmware
+        if current_stage is stage:
+            self.current_differential_firmware = None
+        elif current_stage is not None and current_stage.runtime_dir == stage.runtime_dir:
+            return
+        self._release_staging_workspace(stage.runtime_dir)
+
     @staticmethod
     def _release_staging_workspace(runtime_dir: Path) -> None:
         """Release a superseded or failed staging candidate without raising."""

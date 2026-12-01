@@ -177,7 +177,7 @@ def test_setup_failure_retains_variant_status_summary_and_diagnostics(tmp_path, 
     }
 
 
-def test_pytest_runtime_materializes_named_dut_variants(tmp_path, monkeypatch):
+def test_pytest_runtime_metadata_contains_named_dut_variants(tmp_path):
     session = _session(tmp_path)
     session.manifest.dut_variants = {
         "dcdc": FirmwareImage(name="dut-dcdc.s37", url="dut-dcdc.s37"),
@@ -185,22 +185,19 @@ def test_pytest_runtime_materializes_named_dut_variants(tmp_path, monkeypatch):
     }
     for name in ("dut.s37", "dut-dcdc.s37", "dut-no-dcdc.s37", "tester.s37", "sl_bt.xapi"):
         (tmp_path / name).write_bytes(name.encode("ascii"))
-    monkeypatch.setattr(
-        cms_bench,
-        "_load_requested_test_config",
-        lambda session: {
-            "firmware": {
-                "dut_slcp": "apps/ncp_ble_dut.slcp",
-                "tester_slcp": "apps/ncp_ble_tester.slcp",
-            }
-        },
-    )
-
     prepared = cms_bench._prepare_pytest_runtime(session, BenchResources())
 
-    build_root = prepared["build_root"]
-    assert (build_root / "ncp_ble_dut_dcdc" / "cmake_gcc" / "build" / "base" / "dut-dcdc.s37").read_bytes() == b"dut-dcdc.s37"
-    assert (build_root / "ncp_ble_dut" / "cmake_gcc" / "build" / "base" / "dut-no-dcdc.s37").read_bytes() == b"dut-no-dcdc.s37"
+    metadata = json.loads(prepared["metadata_path"].read_text(encoding="utf-8"))
+    assert metadata["firmware"]["dut_variants"] == {
+        "dcdc": {
+            "image": str(tmp_path / "dut-dcdc.s37"),
+            "sha256": hashlib.sha256(b"dut-dcdc.s37").hexdigest(),
+        },
+        "no_dcdc": {
+            "image": str(tmp_path / "dut-no-dcdc.s37"),
+            "sha256": hashlib.sha256(b"dut-no-dcdc.s37").hexdigest(),
+        },
+    }
 
 
 def test_pytest_runtime_metadata_contains_requested_config_hash(tmp_path, monkeypatch):

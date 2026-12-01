@@ -34,16 +34,36 @@ def test_workbook_links_each_result_side_to_its_sdk_metadata(tmp_path: Path) -> 
     output = write_diff_excel_report({"records": [record]}, tmp_path / "report.xlsx")
     workbook = load_workbook(output)
     try:
-        assert workbook.sheetnames == ["Differential Results", "Comparison rules", "SiSDK_2026.6.1_101", "SiSDK_2026.6.2_202"]
-        assert workbook["SiSDK_2026.6.1_101"]["C6"].value == "aaaa"
-        assert workbook["SiSDK_2026.6.2_202"]["C6"].value == "bbbb"
+        assert workbook.sheetnames == [
+            "Differential Results",
+            "Test Parameters",
+            "SiSDK_2026.6.1_101",
+            "SiSDK_2026.6.2_202",
+        ]
+        assert workbook["SiSDK_2026.6.1_101"]["H2"].value == "aaaa"
+        assert workbook["SiSDK_2026.6.2_202"]["H2"].value == "bbbb"
         results = workbook["Differential Results"]
-        assert "SiSDK_2026.6.1_101" in results["K2"].hyperlink.target
-        assert "SiSDK_2026.6.2_202" in results["L2"].hyperlink.target
-        assert '"interval": 200' in results["N2"].value
-        assert "V2: configuration unavailable" in results["N2"].value
-        assert "version1/result.json" in results["O2"].value
-        assert "V2 − V1" in workbook["Comparison rules"]["B1"].value
+        result_headers = {cell.value: cell.column for cell in results[1]}
+        baseline_label = "SiSDK 2026.6.1 build 101 (baseline)"
+        candidate_label = "SiSDK 2026.6.2 build 202 (candidate)"
+        assert result_headers[baseline_label] == 12
+        assert result_headers[candidate_label] == 11
+        assert results.cell(2, result_headers[f"{baseline_label} Run"]).hyperlink.target.endswith(
+            "'SiSDK_2026.6.1_101'!A1"
+        )
+        assert results.cell(2, result_headers[f"{candidate_label} Run"]).hyperlink.target.endswith(
+            "'SiSDK_2026.6.2_202'!A1"
+        )
+        assert results.max_column == 19
+
+        parameters = workbook["Test Parameters"]
+        assert '"interval": 200' in parameters["J2"].value
+        assert "configuration unavailable" in parameters["K2"].value
+        assert "SiSDK 2026.6.2 build 202 (candidate)" in parameters["N3"].value
+        assert "SiSDK 2026.6.1 build 101 (baseline)" in parameters["N3"].value
+        assert parameters["M1"].value == "Comparison Rules"
+        assert parameters.max_column == 14
+        assert results.max_row == 8
     finally:
         workbook.close()
 
@@ -423,7 +443,7 @@ def test_aggregates_samples_and_reports_statistics(tmp_path: Path) -> None:
     try:
         rows = list(
             workbook["Differential Results"].iter_rows(
-                min_row=2, max_col=9, values_only=True
+                min_row=2, max_col=19, values_only=True
             )
         )
         expected_excel_metrics = [
@@ -436,13 +456,22 @@ def test_aggregates_samples_and_reports_statistics(tmp_path: Path) -> None:
             "interval [nJ]",
         ]
         assert len(rows) == 14
-        assert [row[2] for row in rows[:7]] == expected_excel_metrics
-        assert [row[2] for row in rows[7:]] == expected_excel_metrics
-        assert rows[0][1] == "DCDC"
-        assert rows[7][1] == "NO_DCDC"
+        assert [row[9] for row in rows[:7]] == expected_excel_metrics
+        assert [row[9] for row in rows[7:]] == expected_excel_metrics
+        assert rows[0][7] == "DCDC"
+        assert rows[7][7] == "NO_DCDC"
         for row in (rows[2], rows[3]):
-            assert row[3:7] == ("N/A", "N/A", "N/A", "N/A")
-            assert row[7] == "UNAVAILABLE"
+            assert row[10:14] == ("N/A", "N/A", "N/A", "N/A")
+            assert row[14] == "UNAVAILABLE"
+        parameter_rows = list(
+            workbook["Test Parameters"].iter_rows(
+                min_row=2, max_row=3, max_col=11, values_only=True
+            )
+        )
+        assert [row[7] for row in parameter_rows] == ["DCDC", "NO_DCDC"]
+        assert workbook["Test Parameters"]["M1"].value == "Comparison Rules"
+        assert workbook["SiSDK_2025.12.0_unknown"].max_row == 2
+        assert workbook["SiSDK_2026.6.0_unknown"].max_row == 2
     finally:
         workbook.close()
 
@@ -574,7 +603,7 @@ def test_rejects_result_without_nonempty_firmware_variant(
     [
         ("test_run", "sample_index", 0, "unexpected or missing sample_index"),
         ("dataset", "partition", "unexpected", "partition does not match"),
-        ("firmware", "firmware_role", "no_dcdc", "firmware role does not match"),
+        ("firmware", "firmware_role", "no_dcdc", "duplicate sample 1"),
         ("firmware", "board", "different-board", "board does not match"),
         ("firmware", "device", "EFR32MG24", "disagree on board, device"),
         ("parameters", "supply_voltage_v", 1.55, "supply voltage does not match"),

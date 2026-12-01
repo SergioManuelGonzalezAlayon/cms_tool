@@ -22,6 +22,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.table import Table, TableStyleInfo
 
 
 class DifferentialPairingError(ValueError):
@@ -637,16 +638,12 @@ def write_diff_comparison_report(report: dict[str, Any], output_path: Path) -> P
 
 
 def write_diff_excel_report(report: dict[str, Any], output_path: Path) -> Path:
-    """Write grouped results and the corresponding SiSDK metadata sheets.
-
-    Each normalized test identity contributes one row per terminal metric. Test
-    and firmware-role labels are merged across their metric rows; execution
-    evidence is retained in trailing, hidden columns for audit purposes.
-    """
+    """Write all differential results, test parameters, and SDK metadata."""
 
     records = report.get("records")
     if not isinstance(records, list):
         raise ValueError("diff comparison report must contain a records list")
+
     identity_fields = (
         "feature",
         "config_path",
@@ -658,55 +655,8 @@ def write_diff_excel_report(report: dict[str, Any], output_path: Path) -> Path:
         "firmware_role",
         "supply_voltage_v",
     )
-    test_group_fields = tuple(
-        field for field in identity_fields if field != "firmware_role"
-    )
     identity_keys: set[tuple[Any, ...]] = set()
-    row_keys: set[tuple[tuple[Any, ...], str]] = set()
-    mode_ranges: list[tuple[int, int]] = []
-    expected_merged_ranges: list[str] = []
-    test_group_rows: dict[tuple[Any, ...], tuple[int, int]] = {}
-    headers = (
-        "Test",
-        "DCDC Mode",
-        "Metric",
-        "Version 2",
-        "Version 1",
-        "Δ (V2 − V1)",
-        "Change",
-        "Result",
-        "Test Result",
-        "Setup",
-        "V1 Run",
-        "V2 Run",
-        "Reason",
-        "Configuration",
-        "Measurement evidence",
-    )
-
-    workbook = Workbook()
-    worksheet = workbook.active
-    worksheet.title = "Differential Results"
-    worksheet.append(headers)
-    worksheet.sheet_view.showGridLines = False
-    for cell in worksheet[1]:
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill(fill_type="solid", fgColor="243746")
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    worksheet.row_dimensions[1].height = 30
-    rules = workbook.create_sheet("Comparison rules")
-    thresholds = report.get("thresholds") or {}
-    rules.append(["Comparison", "Change (%) = 100 × (V2 − V1) / V1; V1 is the baseline."])
-    rules.append(["Warning", f"Increase ≥ {thresholds.get('warning_percent', 1.5)}% and below the failure threshold."])
-    rules.append(["Failure", f"Increase ≥ {thresholds.get('failure_percent', 2.0)}%, or absolute change ≥ 10%."])
-    rules.append(["Pass", "All other available changes."])
-    rules.append(["Unavailable", "A zero baseline or missing metric prevents comparison."])
-    rules.append(["Evidence", "Result paths identify the measurement evidence for each side."])
-    rules.column_dimensions["A"].width = 20
-    rules.column_dimensions["B"].width = 90
-    sdk_sheets: dict[str, dict[str, Any]] = {}
-
-    valid_records: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    valid_records: list[dict[str, Any]] = []
     for record in records:
         if not isinstance(record, dict) or not isinstance(record.get("identity"), dict):
             raise ValueError("diff comparison report contains an invalid normalized record")
@@ -715,298 +665,669 @@ def write_diff_excel_report(report: dict[str, Any], output_path: Path) -> Path:
         if identity_key in identity_keys:
             raise ValueError("diff comparison report contains a duplicate test identity")
         identity_keys.add(identity_key)
-        test_group_key = tuple(identity.get(field) for field in test_group_fields)
-        valid_records.append((test_group_key, record))
+        valid_records.append(record)
 
     valid_records.sort(
-        key=lambda item: (
-            tuple(str(value or "") for value in item[0]),
-            str(item[1]["identity"].get("firmware_role") or "").upper(),
+        key=lambda record: tuple(
+            str(record["identity"].get(field) or "") for field in identity_fields
         )
     )
 
-    for test_group_key, record in valid_records:
+    def variant_for(record: dict[str, Any], side: str) -> dict[str, Any]:
+        variant = record.get(side)
+        return variant if isinstance(variant, dict) else {}
+
+    def provenance_for(variant: dict[str, Any]) -> dict[str, Any]:
+        provenance = variant.get("provenance")
+        return provenance if isinstance(provenance, dict) else {}
+
+    def sdk_identity(variant: dict[str, Any]) -> tuple[str | None, str | None]:
+        provenance = provenance_for(variant)
+        metadata = provenance.get("sisdk_metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        sdk = provenance.get("sisdk")
+        sdk = sdk if isinstance(sdk, dict) else {}
+        version = (
+            metadata.get("version")
+            or provenance.get("dut_sdk_version")
+            or provenance.get("sisdk_version")
+            or sdk.get("version")
+        )
+        build = (
+            metadata.get("build_number")
+            or provenance.get("dut_sdk_artifactory_build")
+            or provenance.get("sisdk_artifactory_build")
+            or provenance.get("build_number")
+        )
+        return (
+            str(version) if version not in (None, "") else None,
+            str(build) if build not in (None, "") else None,
+        )
+
+    sdk_identities: dict[str, tuple[tuple[str | None, str | None], ...]] = {}
+    for side in ("version1", "version2"):
+        identities: set[tuple[str | None, str | None]] = set()
+        for record in valid_records:
+            identity = sdk_identity(variant_for(record, side))
+            if identity != (None, None):
+                identities.add(identity)
+        if not identities:
+            identities.add((None, None))
+        sdk_identities[side] = tuple(
+            sorted(identities, key=lambda item: (item[0] or "", item[1] or ""))
+        )
+
+    def sdk_label(side: str, suffix: str) -> str:
+        identities = sdk_identities[side]
+        labels = [
+            f"SiSDK {version or 'version unavailable'} build {build or 'build unavailable'}"
+            for version, build in identities
+        ]
+        return f"{' / '.join(labels)} ({suffix})"
+
+    baseline_label = sdk_label("version1", "baseline")
+    candidate_label = sdk_label("version2", "candidate")
+    if baseline_label == candidate_label:
+        baseline_label += " first side"
+        candidate_label += " second side"
+
+    def metadata_sheet_name(side: str) -> str:
+        identities = sdk_identities[side]
+        version, build = identities[0]
+        extra_builds = f"_plus_{len(identities) - 1}" if len(identities) > 1 else ""
+        base = f"SiSDK_{version or 'unknown'}_{build or 'unknown'}{extra_builds}"
+        invalid_characters = set("[]:*?/\\")
+        base = "".join(
+            "_" if character in invalid_characters else character for character in base
+        ).strip("' ") or "SiSDK_Metadata"
+        candidate = base[:31]
+        if candidate not in {"Differential Results", "Test Parameters"}:
+            return candidate
+        suffix = "_Baseline" if side == "version1" else "_Candidate"
+        return f"{base[:31 - len(suffix)]}{suffix}"
+
+    metadata_sheet_names = {
+        "version1": metadata_sheet_name("version1"),
+        "version2": metadata_sheet_name("version2"),
+    }
+    if metadata_sheet_names["version1"] == metadata_sheet_names["version2"]:
+        suffixes = {"version1": "_Baseline", "version2": "_Candidate"}
+        for side, suffix in suffixes.items():
+            name = metadata_sheet_names[side]
+            metadata_sheet_names[side] = f"{name[:31 - len(suffix)]}{suffix}"
+
+    result_headers = (
+        "Feature",
+        "Configuration",
+        "Config Hash",
+        "Partition",
+        "Mode",
+        "Board",
+        "Device",
+        "DCDC Mode",
+        "Supply Voltage [V]",
+        "Metric",
+        candidate_label,
+        baseline_label,
+        f"Δ ({candidate_label} − {baseline_label})",
+        "Change [%]",
+        "Metric Result",
+        "Differential Result",
+        f"{baseline_label} Run",
+        f"{candidate_label} Run",
+        "Reason",
+    )
+    parameter_headers = (
+        "Feature",
+        "Configuration",
+        "Config Hash",
+        "Partition",
+        "Mode",
+        "Board",
+        "Device",
+        "DCDC Mode",
+        "Supply Voltage [V]",
+        f"{baseline_label} Test Configuration",
+        f"{candidate_label} Test Configuration",
+    )
+    metadata_headers = (
+        "SiSDK Version",
+        "Build",
+        "Metadata Status",
+        "Lockfile Source",
+        "Lockfile SHA-256",
+        "Library",
+        "Version and Channel",
+        "Revision",
+        "Timestamp",
+    )
+
+    workbook = Workbook()
+    results = workbook.active
+    results.title = "Differential Results"
+    parameters = workbook.create_sheet("Test Parameters")
+    metadata_sheets = {
+        "version1": workbook.create_sheet(metadata_sheet_names["version1"]),
+        "version2": workbook.create_sheet(metadata_sheet_names["version2"]),
+    }
+    results.append(result_headers)
+    parameters.append(parameter_headers)
+    for worksheet in metadata_sheets.values():
+        worksheet.append(metadata_headers)
+
+    row_keys: set[tuple[tuple[Any, ...], str]] = set()
+
+    def configuration_text(variant: dict[str, Any]) -> str:
+        configuration = variant.get("test_configuration")
+        if isinstance(configuration, (dict, list)):
+            return json.dumps(configuration, sort_keys=True)
+        return "configuration unavailable"
+
+    def execution_summary(variant: dict[str, Any], label: str) -> str:
+        parts = [
+            label,
+            str(variant.get("execution_status") or "missing_result"),
+        ]
+        if variant.get("cms_bench_id"):
+            parts.append(f"Bench {variant['cms_bench_id']}")
+        if variant.get("measured_at"):
+            parts.append(str(variant["measured_at"]))
+        return " · ".join(parts)
+
+    def metadata_rows(side: str) -> list[list[Any]]:
+        metadata_sets: set[tuple[str, str, str, str, str, tuple[str, ...]]] = set()
+        for record in valid_records:
+            variant = variant_for(record, side)
+            provenance = provenance_for(variant)
+            metadata = provenance.get("sisdk_metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
+            version, build = sdk_identity(variant)
+            lockfile = metadata.get("conan_lock")
+            lockfile = lockfile if isinstance(lockfile, dict) else {}
+            libraries = metadata.get("libraries")
+            libraries = libraries if isinstance(libraries, list) else []
+            if any(not isinstance(entry, str) for entry in libraries):
+                raise ValueError(
+                    "diff comparison report contains an invalid SiSDK library entry"
+                )
+            metadata_sets.add(
+                (
+                    version or "",
+                    build or "",
+                    str(metadata.get("status") or "metadata unavailable"),
+                    str(lockfile.get("source") or ""),
+                    str(lockfile.get("sha256") or ""),
+                    tuple(libraries),
+                )
+            )
+        if not metadata_sets:
+            metadata_sets.add(("", "", "metadata unavailable", "", "", ()))
+
+        rows: list[list[Any]] = []
+        for version, build, status, source, sha256, libraries in sorted(metadata_sets):
+            for entry in libraries or (None,):
+                library = ""
+                package_version = ""
+                revision = ""
+                timestamp = ""
+                if entry:
+                    reference, separator, revision_time = entry.partition("#")
+                    library, _, package_version = reference.partition("/")
+                    revision, _, timestamp = revision_time.partition("%")
+                    if not separator:
+                        revision = ""
+                rows.append(
+                    [
+                        version,
+                        build,
+                        status,
+                        source,
+                        sha256,
+                        library,
+                        package_version,
+                        revision,
+                        timestamp,
+                    ]
+                )
+        return rows
+
+    for record in valid_records:
         identity = record["identity"]
         identity_key = tuple(identity.get(field) for field in identity_fields)
         variants = {
-            name: record.get(name) if isinstance(record.get(name), dict) else {}
-            for name in ("version1", "version2")
+            side: variant_for(record, side)
+            for side in ("version1", "version2")
         }
-        config_path = str(identity.get("config_path") or "")
-        config_name = Path(config_path).name if config_path else "N/A"
-        test_name = str(identity.get("feature") or "Unknown test")
-        if config_name and config_name != "N/A":
-            test_name = f"{test_name}"
-        role = str(identity.get("firmware_role") or "UNKNOWN").upper()
-        run_details: dict[str, str] = {}
-        run_sheets: dict[str, str] = {}
-        for variant_name in ("version1", "version2"):
-            variant = variants[variant_name]
-            provenance = variant.get("provenance")
-            if not isinstance(provenance, dict):
-                provenance = {}
-            metadata = provenance.get("sisdk_metadata")
-            if isinstance(metadata, dict) and metadata.get("status") == "complete":
-                version = str(metadata.get("version") or "")
-                build = str(metadata.get("build_number") or "")
-                libraries = metadata.get("libraries")
-                if version and build.isdecimal() and isinstance(libraries, list):
-                    sheet_name = f"SiSDK_{version}_{build}"
-                    if len(sheet_name) > 31 or any(c in sheet_name for c in '[]:*?/\\'):
-                        raise ValueError(f"invalid SiSDK metadata sheet name: {sheet_name}")
-                    if sheet_name in sdk_sheets and (
-                        sdk_sheets[sheet_name].get("libraries") != libraries
-                        or sdk_sheets[sheet_name].get("conan_lock", {}).get("sha256")
-                        != metadata.get("conan_lock", {}).get("sha256")
-                    ):
-                        raise ValueError(f"conflicting metadata for {sheet_name}")
-                    if sheet_name not in sdk_sheets:
-                        sdk_sheets[sheet_name] = metadata
-                        sdk_sheet = workbook.create_sheet(sheet_name)
-                        sdk_sheet.append(["SiSDK version", version])
-                        sdk_sheet.append(["Build", build])
-                        sdk_sheet.append(["Lockfile source", metadata.get("conan_lock", {}).get("source", "")])
-                        sdk_sheet.append(["Lockfile SHA-256", metadata.get("conan_lock", {}).get("sha256", "")])
-                        sdk_sheet.append(["Library", "Version and channel", "Revision", "Timestamp"])
-                        for entry in libraries:
-                            if not isinstance(entry, str):
-                                raise ValueError(f"invalid lockfile entry for {sheet_name}")
-                            reference, separator, revision_time = entry.partition("#")
-                            library, _, package_version = reference.partition("/")
-                            revision, _, timestamp = revision_time.partition("%")
-                            sdk_sheet.append([library, package_version, revision if separator else "", timestamp])
-                        sdk_sheet.freeze_panes = "A6"
-                        for column, width in {"A": 36, "B": 40, "C": 46, "D": 22}.items():
-                            sdk_sheet.column_dimensions[column].width = width
-                    run_sheets[variant_name] = sheet_name
-            sdk = provenance.get("sisdk")
-            sdk_version = provenance.get("dut_sdk_version") or provenance.get("sisdk_version")
-            if not sdk_version and isinstance(sdk, dict):
-                sdk_version = sdk.get("version")
-            sdk_build = (
-                provenance.get("dut_sdk_artifactory_build")
-                or provenance.get("sisdk_artifactory_build")
-                or provenance.get("build_number")
-            )
-            run_parts = [f"SiSDK {sdk_version}" if sdk_version else "SiSDK N/A"]
-            if isinstance(metadata, dict):
-                sdk_version = metadata.get("version") or sdk_version
-                sdk_build = metadata.get("build_number") or sdk_build
-                run_parts = [f"SiSDK {sdk_version}" if sdk_version else "SiSDK N/A"]
-            if variant_name not in run_sheets:
-                run_parts.append("metadata unavailable")
-            if sdk_build:
-                run_parts.append(f"Build {sdk_build}")
-            run_parts.append(str(variant.get("execution_status") or "missing_result"))
-            if variant.get("cms_bench_id"):
-                run_parts.append(f"Bench {variant['cms_bench_id']}")
-            if variant.get("measured_at"):
-                run_parts.append(str(variant["measured_at"]))
-            run_details[variant_name] = " · ".join(run_parts)
-
-        supply_voltage = identity.get("supply_voltage_v")
-        supply_label = "N/A" if supply_voltage is None else f"{supply_voltage} V"
-        setup_parts = [
-            str(identity.get("board") or ""),
-            str(identity.get("device") or ""),
-            supply_label,
-            str(identity.get("partition") or ""),
-            str(identity.get("mode") or ""),
-        ]
-        setup = " · ".join(part for part in setup_parts if part)
+        parameters.append(
+            [
+                identity.get("feature") or "Unknown test",
+                identity.get("config_path") or "Configuration unavailable",
+                identity.get("config_hash") or "",
+                identity.get("partition") or "",
+                identity.get("mode") or "",
+                identity.get("board") or "",
+                identity.get("device") or "",
+                str(identity.get("firmware_role") or "").upper(),
+                identity.get("supply_voltage_v"),
+                configuration_text(variants["version1"]),
+                configuration_text(variants["version2"]),
+            ]
+        )
         comparisons = {
             metric.get("variable"): metric
             for metric in record.get("metrics", [])
             if isinstance(metric, dict)
         }
-        record_start_row = worksheet.max_row + 1
-        metric_order = _TABLE_METRIC_ORDER
-        for variable in metric_order:
+        for variable in _TABLE_METRIC_ORDER:
             row_key = (identity_key, variable)
             if row_key in row_keys:
                 raise ValueError("diff comparison report contains a duplicate test metric")
             row_keys.add(row_key)
 
+            comparison = comparisons.get(variable, {})
+            if not isinstance(comparison, dict):
+                comparison = {}
             observations: dict[str, dict[str, Any]] = {}
             reasons: list[str] = []
-            record_reason = record.get("reason")
-            comparison = comparisons.get(variable, {})
             metric_reason = comparison.get("reason")
             if metric_reason:
                 reasons.append(str(metric_reason))
-            elif record.get("differential_status") == "INCOMPLETE" and record_reason:
-                reasons.append(str(record_reason))
-            for variant_name, label in (("version1", "V1"), ("version2", "V2")):
-                variant_metrics = variants[variant_name].get("metrics")
+            elif record.get("differential_status") == "INCOMPLETE" and record.get("reason"):
+                reasons.append(str(record["reason"]))
+
+            for side, label in (
+                ("version1", baseline_label),
+                ("version2", candidate_label),
+            ):
+                variant_metrics = variants[side].get("metrics")
                 observation = (
                     variant_metrics.get(variable)
                     if isinstance(variant_metrics, dict)
                     else None
                 )
-                observations[variant_name] = (
-                    observation if isinstance(observation, dict) else {}
-                )
+                observations[side] = observation if isinstance(observation, dict) else {}
                 if not (
-                    observations[variant_name].get("available")
-                    and observations[variant_name].get("value") is not None
+                    observations[side].get("available")
+                    and observations[side].get("value") is not None
                 ):
-                    reason = (
-                        observations[variant_name].get("availability_reason")
-                    )
-                    reasons.append(f"{label}: {reason or 'metric_value_unavailable'}")
+                    reason = observations[side].get("availability_reason")
+                    reasons.append(f"{label}: {reason or 'metric value unavailable'}")
 
-            metric_status = comparison.get("status") or "UNAVAILABLE"
-            row = [
-                test_name,
-                role,
-                _format_metric_name(variable, include_unit=True),
-                observations["version2"].get("value")
-                if observations["version2"].get("available")
-                and observations["version2"].get("value") is not None
-                else "N/A",
+            baseline_value = (
                 observations["version1"].get("value")
                 if observations["version1"].get("available")
                 and observations["version1"].get("value") is not None
-                else "N/A",
+                else "N/A"
+            )
+            candidate_value = (
+                observations["version2"].get("value")
+                if observations["version2"].get("available")
+                and observations["version2"].get("value") is not None
+                else "N/A"
+            )
+            row = [
+                identity.get("feature") or "Unknown test",
+                identity.get("config_path") or "Configuration unavailable",
+                identity.get("config_hash") or "",
+                identity.get("partition") or "",
+                identity.get("mode") or "",
+                identity.get("board") or "",
+                identity.get("device") or "",
+                str(identity.get("firmware_role") or "").upper(),
+                identity.get("supply_voltage_v"),
+                _format_metric_name(variable, include_unit=True),
+                candidate_value,
+                baseline_value,
                 comparison.get("delta")
                 if comparison.get("delta") is not None
                 else "N/A",
                 comparison.get("percent")
                 if comparison.get("percent") is not None
                 else "N/A",
-                metric_status,
-                record.get("differential_status", "INCOMPLETE"),
-                setup,
-                run_details["version1"],
-                run_details["version2"],
+                comparison.get("status") or "UNAVAILABLE",
+                record.get("differential_status") or "INCOMPLETE",
+                execution_summary(variants["version1"], baseline_label),
+                execution_summary(variants["version2"], candidate_label),
                 "; ".join(dict.fromkeys(reasons)),
-                "\n".join(
-                    f"{label}: {json.dumps(variants[name].get('test_configuration'), sort_keys=True)}"
-                    if isinstance(variants[name].get('test_configuration'), dict)
-                    else f"{label}: configuration unavailable"
-                    for name, label in (("version1", "V1"), ("version2", "V2"))
-                ),
-                "\n".join(f"{label}: {variants[name].get('artifact_path') or 'unavailable'}"
-                          for name, label in (("version1", "V1"), ("version2", "V2"))),
             ]
+            results.append(row)
+            result_row = results.max_row
+            for side, header in (
+                ("version1", f"{baseline_label} Run"),
+                ("version2", f"{candidate_label} Run"),
+            ):
+                cell = results.cell(
+                    row=result_row,
+                    column=result_headers.index(header) + 1,
+                )
+                cell.hyperlink = f"#'{metadata_sheet_names[side]}'!A1"
+                cell.font = Font(color="0563C1", underline="single")
+
+    for side, worksheet in metadata_sheets.items():
+        for row in metadata_rows(side):
             worksheet.append(row)
-            for variant_name, column in (("version1", 11), ("version2", 12)):
-                if variant_name in run_sheets:
-                    cell = worksheet.cell(row=worksheet.max_row, column=column)
-                    cell.hyperlink = f"#'{run_sheets[variant_name]}'!A1"
-                    cell.font = Font(color="0563C1", underline="single")
-            row_fill = PatternFill(
-                fill_type="solid",
-                fgColor="EAF1F8" if (worksheet.max_row % 2) == 0 else "FFFFFF",
+
+    thresholds = report.get("thresholds")
+    thresholds = thresholds if isinstance(thresholds, dict) else {}
+    warning_threshold = thresholds.get("warning_percent", 1.5)
+    failure_threshold = thresholds.get("failure_percent", 2.0)
+    rules_column = len(parameter_headers) + 2
+    rule_rows = [
+        (
+            "Formula",
+            f"Change [%] = 100 × ({candidate_label} − {baseline_label}) / {baseline_label}.",
+        ),
+        (
+            "Warning",
+            f"Increase ≥ {warning_threshold}% and below the failure threshold.",
+        ),
+        (
+            "Failure",
+            f"Increase ≥ {failure_threshold}%, or absolute change ≥ 10%.",
+        ),
+        ("Pass", "All other available changes."),
+        ("Unavailable", "A zero baseline or missing metric prevents comparison."),
+    ]
+    parameters.cell(row=1, column=rules_column, value="Comparison Rules")
+    parameters.cell(row=2, column=rules_column, value="Rule")
+    parameters.cell(row=2, column=rules_column + 1, value="Description")
+    for offset, rule in enumerate(rule_rows, start=3):
+        parameters.cell(row=offset, column=rules_column, value=rule[0])
+        parameters.cell(row=offset, column=rules_column + 1, value=rule[1])
+
+    def style_sheet(
+        worksheet: Any,
+        headers: tuple[str, ...],
+        data_row_count: int,
+        table_name: str,
+        freeze_panes: str,
+        widths: tuple[float, ...],
+        *,
+        row_height: float,
+    ) -> tuple[str | None, str | None]:
+        worksheet.sheet_view.showGridLines = False
+        worksheet.freeze_panes = freeze_panes
+        worksheet.row_dimensions[1].height = 38
+        for column, width in enumerate(widths, start=1):
+            worksheet.column_dimensions[get_column_letter(column)].width = width
+        for cell in worksheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill(fill_type="solid", fgColor="243746")
+            cell.alignment = Alignment(
+                horizontal="center", vertical="center", wrap_text=True
             )
-            for cell in worksheet[worksheet.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+        for row_number in range(2, data_row_count + 2):
+            worksheet.row_dimensions[row_number].height = row_height
+            for cell in worksheet[row_number]:
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
-                cell.fill = row_fill
+                cell.fill = PatternFill(
+                    fill_type="solid",
+                    fgColor="EAF1F8" if row_number % 2 == 0 else "FFFFFF",
+                )
                 cell.border = Border(bottom=Side(style="thin", color="B4C7E7"))
-
-        record_end_row = worksheet.max_row
-        mode_ranges.append((record_start_row, record_end_row))
-        previous_range = test_group_rows.get(test_group_key)
-        if previous_range is None:
-            test_group_rows[test_group_key] = (record_start_row, record_end_row)
-        else:
-            test_group_rows[test_group_key] = (previous_range[0], record_end_row)
-
-    group_fill = PatternFill(fill_type="solid", fgColor="D9E5F2")
-    for start_row, end_row in mode_ranges:
-        for row_number in range(start_row, end_row + 1):
-            worksheet.cell(row=row_number, column=2).fill = group_fill
-        worksheet.cell(row=start_row, column=2).alignment = Alignment(
-            horizontal="center", vertical="center", wrap_text=True
+        if not data_row_count:
+            return None, None
+        table_ref = (
+            f"A1:{get_column_letter(len(headers))}{data_row_count + 1}"
         )
-        worksheet.merge_cells(
-            start_row=start_row,
-            start_column=2,
-            end_row=end_row,
-            end_column=2,
+        table = Table(displayName=table_name, ref=table_ref)
+        table.tableStyleInfo = TableStyleInfo(
+            name="TableStyleMedium2",
+            showFirstColumn=False,
+            showLastColumn=False,
+            showRowStripes=True,
+            showColumnStripes=False,
         )
-        expected_merged_ranges.append(f"B{start_row}:B{end_row}")
+        worksheet.add_table(table)
+        return table_name, table_ref
 
-    for start_row, end_row in test_group_rows.values():
-        for row_number in range(start_row, end_row + 1):
-            worksheet.cell(row=row_number, column=1).fill = group_fill
-        worksheet.cell(row=start_row, column=1).alignment = Alignment(
-            horizontal="center", vertical="center", wrap_text=True
+    result_row_count = len(valid_records) * len(_TABLE_METRIC_ORDER)
+    result_status_columns = (
+        result_headers.index("Metric Result") + 1,
+        result_headers.index("Differential Result") + 1,
+    )
+    result_table = style_sheet(
+        results,
+        result_headers,
+        result_row_count,
+        "DifferentialResults",
+        "C2",
+        (
+            18, 42, 20, 18, 16, 18, 18, 16, 18, 22,
+            30, 30, 36, 15, 18, 20, 48, 48, 54,
+        ),
+        row_height=60,
+    )
+    parameter_table = style_sheet(
+        parameters,
+        parameter_headers,
+        len(valid_records),
+        "TestParameters",
+        "C2",
+        (18, 42, 20, 18, 16, 18, 18, 16, 18, 48, 48),
+        row_height=48,
+    )
+    metadata_tables: dict[str, tuple[str | None, str | None]] = {}
+    for side, worksheet in metadata_sheets.items():
+        metadata_row_count = worksheet.max_row - 1
+        table_name = (
+            "BaselineSiSDKMetadata"
+            if side == "version1"
+            else "CandidateSiSDKMetadata"
         )
-        worksheet.merge_cells(
-            start_row=start_row,
-            start_column=1,
-            end_row=end_row,
-            end_column=1,
+        metadata_tables[side] = style_sheet(
+            worksheet,
+            metadata_headers,
+            metadata_row_count,
+            table_name,
+            "C2",
+            (20, 14, 22, 24, 68, 34, 40, 46, 22),
+            row_height=32,
         )
-        expected_merged_ranges.append(f"A{start_row}:A{end_row}")
 
-    worksheet.freeze_panes = "D2"
-    column_widths = {
-        "A": 32,
-        "B": 13,
-        "C": 22,
-        "D": 15,
-        "E": 15,
-        "F": 17,
-        "G": 12,
-        "H": 13,
-        "I": 16,
-        "J": 30,
-        "K": 36,
-        "L": 36,
-        "M": 42,
-        "N": 70,
-        "O": 70,
-    }
-    for column, width in column_widths.items():
-        worksheet.column_dimensions[column].width = width
-    worksheet.column_dimensions.group("I", "J", outline_level=1, hidden=True)
-    for row in worksheet.iter_rows(min_row=2):
-        worksheet.row_dimensions[row[0].row].height = 60
-        for cell in row:
-            cell.alignment = Alignment(vertical="center")
-        for cell in row[13:15]:
+    for row_number in range(2, results.max_row + 1):
+        for header in (candidate_label, baseline_label):
+            results.cell(
+                row=row_number,
+                column=result_headers.index(header) + 1,
+            ).number_format = "0.######;-0.######;0"
+        results.cell(
+            row=row_number,
+            column=result_headers.index(
+                f"Δ ({candidate_label} − {baseline_label})"
+            ) + 1,
+        ).number_format = "+0.######;-0.######;0"
+        results.cell(
+            row=row_number,
+            column=result_headers.index("Change [%]") + 1,
+        ).number_format = '+0.00"%";-0.00"%";0.00"%"'
+
+    if result_row_count:
+        for column in result_status_columns:
+            _apply_status_conditional_formatting(
+                results,
+                column,
+                first_data_row=2,
+            )
+
+    rules_title = parameters.cell(row=1, column=rules_column)
+    rules_title.font = Font(bold=True, color="FFFFFF")
+    rules_title.fill = PatternFill(fill_type="solid", fgColor="243746")
+    rules_header = parameters[2]
+    for cell in rules_header[rules_column - 1 : rules_column + 1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill(fill_type="solid", fgColor="5B7184")
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+    for row_number in range(3, 3 + len(rule_rows)):
+        parameters.row_dimensions[row_number].height = 54
+        for cell in parameters[row_number][rules_column - 1 : rules_column + 1]:
             cell.alignment = Alignment(vertical="center", wrap_text=True)
-    for start_row, end_row in mode_ranges:
-        worksheet.cell(row=start_row, column=2).alignment = Alignment(
-            horizontal="center", vertical="center", wrap_text=True
-        )
-    for start_row, end_row in test_group_rows.values():
-        worksheet.cell(row=start_row, column=1).alignment = Alignment(
-            horizontal="center", vertical="center", wrap_text=True
-        )
-    for row in range(2, worksheet.max_row + 1):
-        for column in (4, 5):
-            worksheet.cell(row=row, column=column).number_format = "0.######;-0.######;0"
-        worksheet.cell(row=row, column=6).number_format = "+0.######;-0.######;0"
-        worksheet.cell(row=row, column=7).number_format = '+0.00"%";-0.00"%";0.00"%"'
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+    parameters.column_dimensions[get_column_letter(rules_column)].width = 20
+    parameters.column_dimensions[get_column_letter(rules_column + 1)].width = 88
 
-    status_columns = (headers.index("Result") + 1, headers.index("Test Result") + 1)
-    if worksheet.max_row > 1:
-        for column in status_columns:
-            _apply_status_conditional_formatting(worksheet, column)
+    expected_sheets: dict[str, dict[str, Any]] = {
+        results.title: {
+            "headers": result_headers,
+            "data_row_count": result_row_count,
+            "max_row": results.max_row,
+            "max_column": results.max_column,
+            "table": result_table,
+            "freeze_panes": "C2",
+            "status_columns": result_status_columns if result_row_count else (),
+            "metric_column": result_headers.index("Metric") + 1,
+        },
+        parameters.title: {
+            "headers": parameter_headers,
+            "data_row_count": len(valid_records),
+            "max_row": parameters.max_row,
+            "max_column": parameters.max_column,
+            "table": parameter_table,
+            "freeze_panes": "C2",
+            "status_columns": (),
+            "rules_column": rules_column,
+            "rules": tuple(rule_rows),
+        },
+    }
+    for side, worksheet in metadata_sheets.items():
+        expected_sheets[worksheet.title] = {
+            "headers": metadata_headers,
+            "data_row_count": worksheet.max_row - 1,
+            "max_row": worksheet.max_row,
+            "max_column": worksheet.max_column,
+            "table": metadata_tables[side],
+            "freeze_panes": "C2",
+            "status_columns": (),
+        }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     workbook.save(output_path)
-    _validate_diff_excel_workbook(
-        output_path,
-        headers,
-        len(row_keys),
-        status_columns if worksheet.max_row > 1 else (),
-        tuple(sorted(expected_merged_ranges)),
-    )
+    _validate_diff_excel_workbook(output_path, expected_sheets)
     return output_path
 
 
-def _apply_status_conditional_formatting(worksheet: Any, column: int) -> None:
+def _validate_diff_excel_workbook(
+    output_path: Path,
+    expected_sheets: dict[str, dict[str, Any]],
+) -> None:
+    """Check the four-sheet report layout and its saved tables."""
+
+    workbook = load_workbook(output_path, data_only=True)
+    try:
+        expected_names = list(expected_sheets)
+        if workbook.sheetnames != expected_names:
+            raise ValueError(
+                "saved diff comparison workbook does not contain the four expected worksheets"
+            )
+        for sheet_name, expected in expected_sheets.items():
+            worksheet = workbook[sheet_name]
+            headers = expected["headers"]
+            if worksheet.max_row != expected["max_row"]:
+                raise ValueError(
+                    f"saved diff comparison workbook has an unexpected row count in {sheet_name}"
+                )
+            if worksheet.max_column != expected["max_column"]:
+                raise ValueError(
+                    f"saved diff comparison workbook has an unexpected column count in {sheet_name}"
+                )
+            actual_headers = tuple(
+                worksheet.cell(row=1, column=column).value
+                for column in range(1, len(headers) + 1)
+            )
+            if actual_headers != headers:
+                raise ValueError(
+                    f"saved diff comparison workbook headers do not match in {sheet_name}"
+                )
+            if worksheet.freeze_panes != expected["freeze_panes"]:
+                raise ValueError(
+                    f"saved diff comparison workbook has unexpected frozen panes in {sheet_name}"
+                )
+            table_name, table_ref = expected["table"]
+            if table_name is None:
+                if worksheet.tables:
+                    raise ValueError(
+                        f"saved diff comparison workbook has an unexpected table in {sheet_name}"
+                    )
+            elif (
+                set(worksheet.tables) != {table_name}
+                or worksheet.tables[table_name].ref != table_ref
+            ):
+                raise ValueError(
+                    f"saved diff comparison workbook has an unexpected table range in {sheet_name}"
+                )
+
+            status_columns = expected["status_columns"]
+            if len(worksheet.conditional_formatting) != len(status_columns):
+                raise ValueError(
+                    f"saved diff comparison workbook is missing result highlighting in {sheet_name}"
+                )
+            for column in status_columns:
+                column_letter = get_column_letter(column)
+                expected_range = (
+                    f"{column_letter}2:"
+                    f"{column_letter}{expected['data_row_count'] + 1}"
+                )
+                matching_ranges = [
+                    cell_range
+                    for cell_range in worksheet.conditional_formatting
+                    if str(cell_range.sqref) == expected_range
+                ]
+                if len(matching_ranges) != 1:
+                    raise ValueError(
+                        f"saved diff comparison workbook has an unexpected highlight range in {sheet_name}"
+                    )
+                rules = worksheet.conditional_formatting[matching_ranges[0]]
+                if len(rules) != 5:
+                    raise ValueError(
+                        f"saved diff comparison workbook has incomplete status highlights in {sheet_name}"
+                    )
+
+            metric_column = expected.get("metric_column")
+            if metric_column is not None and any(
+                worksheet.cell(row=row, column=metric_column).value is None
+                for row in range(2, expected["data_row_count"] + 2)
+            ):
+                raise ValueError(
+                    "saved diff comparison workbook contains a result row without a metric"
+                )
+
+            rules_column = expected.get("rules_column")
+            if rules_column is not None:
+                if worksheet.cell(row=1, column=rules_column).value != "Comparison Rules":
+                    raise ValueError(
+                        "saved diff comparison workbook is missing comparison rules"
+                    )
+                expected_rules = (("Rule", "Description"), *expected["rules"])
+                for offset, rule in enumerate(expected_rules, start=2):
+                    actual_rule = (
+                        worksheet.cell(row=offset, column=rules_column).value,
+                        worksheet.cell(row=offset, column=rules_column + 1).value,
+                    )
+                    if actual_rule != rule:
+                        raise ValueError(
+                            "saved diff comparison workbook has unexpected comparison rules"
+                        )
+    finally:
+        workbook.close()
+
+
+def _apply_status_conditional_formatting(
+    worksheet: Any,
+    column: int,
+    *,
+    first_data_row: int = 2,
+) -> None:
     """Highlight one result column so metric and test outcomes stand out."""
 
     if worksheet.max_row < 2:
         return
     column_letter = get_column_letter(column)
-    cell_range = f"{column_letter}2:{column_letter}{worksheet.max_row}"
+    cell_range = f"{column_letter}{first_data_row}:{column_letter}{worksheet.max_row}"
     status_colors = {
         "PASS": ("D9EAD3", "008000"),
         "WARNING": ("FFF2CC", "C65911"),
@@ -1018,67 +1339,12 @@ def _apply_status_conditional_formatting(worksheet: Any, column: int) -> None:
         worksheet.conditional_formatting.add(
             cell_range,
             FormulaRule(
-                formula=[f'{column_letter}2="{status}"'],
+            formula=[f'{column_letter}{first_data_row}="{status}"'],
                 stopIfTrue=True,
                 fill=PatternFill(fill_type="solid", fgColor=fill_color),
                 font=Font(color=font_color),
             ),
         )
-
-
-def _validate_diff_excel_workbook(
-    output_path: Path,
-    expected_headers: tuple[str, ...],
-    expected_row_count: int,
-    expected_status_columns: tuple[int, ...],
-    expected_merged_ranges: tuple[str, ...],
-) -> None:
-    """Check the saved workbook's grouped layout, row count, and highlights."""
-
-    workbook = load_workbook(output_path, data_only=True)
-    try:
-        if not workbook.sheetnames or workbook.sheetnames[0] != "Differential Results":
-            raise ValueError("saved diff comparison workbook is missing results worksheet")
-        worksheet = workbook["Differential Results"]
-        if worksheet.max_row != expected_row_count + 1:
-            raise ValueError("saved diff comparison workbook has an unexpected data row count")
-        if worksheet.max_column != len(expected_headers):
-            raise ValueError("saved diff comparison workbook has an unexpected column count")
-        actual_headers = tuple(
-            worksheet.cell(row=1, column=column).value
-            for column in range(1, len(expected_headers) + 1)
-        )
-        if actual_headers != expected_headers:
-            raise ValueError("saved diff comparison workbook headers do not match the report")
-        if worksheet.tables:
-            raise ValueError("saved diff comparison workbook must use a grouped worksheet range")
-        if worksheet.freeze_panes != "D2":
-            raise ValueError("saved diff comparison workbook is missing frozen headers and identifiers")
-        actual_merged_ranges = tuple(sorted(str(rng) for rng in worksheet.merged_cells.ranges))
-        if actual_merged_ranges != expected_merged_ranges:
-            raise ValueError("saved diff comparison workbook has unexpected test and mode groups")
-        if any(
-            worksheet.cell(row=row, column=3).value is None
-            for row in range(2, worksheet.max_row + 1)
-        ):
-            raise ValueError("saved diff comparison workbook contains a row without a metric")
-        if len(worksheet.conditional_formatting) != len(expected_status_columns):
-            raise ValueError("saved diff comparison workbook is missing result highlighting")
-        for column in expected_status_columns:
-            column_letter = get_column_letter(column)
-            expected_range = f"{column_letter}2:{column_letter}{worksheet.max_row}"
-            matching_ranges = [
-                cell_range
-                for cell_range in worksheet.conditional_formatting
-                if str(cell_range.sqref) == expected_range
-            ]
-            if len(matching_ranges) != 1:
-                raise ValueError("saved diff comparison workbook has an unexpected highlight range")
-            rules = worksheet.conditional_formatting[matching_ranges[0]]
-            if len(rules) != 5:
-                raise ValueError("saved diff comparison workbook has incomplete status highlights")
-    finally:
-        workbook.close()
 
 
 def _render_legacy_diff_comparison_table(report: dict[str, Any]) -> str:

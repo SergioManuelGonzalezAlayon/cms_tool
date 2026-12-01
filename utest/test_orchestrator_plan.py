@@ -1120,7 +1120,8 @@ def test_orchestrated_job_does_not_write_configured_global_junit(tmp_path, monke
     )
     (tmp_path / "conftest.py").write_text(
         "def pytest_addoption(parser):\n"
-        "    parser.addoption('--cfg')\n",
+        "    parser.addoption('--cfg')\n"
+        "    parser.addoption('--cms-dut-role')\n",
         encoding="utf-8",
     )
     test_file = tmp_path / "test_sample.py"

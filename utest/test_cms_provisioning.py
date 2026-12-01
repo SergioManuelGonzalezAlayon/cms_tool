@@ -28,8 +28,7 @@ def test_failed_startup_reuses_firmware_already_sent_for_same_measurement(
     image_root = tmp_path / "cms-images"
     dut_image = image_root / "dut.s37"
     tester_image = image_root / "tester.s37"
-    dut_image.parent.mkdir(parents=True)
-    tester_image.parent.mkdir(parents=True)
+    image_root.mkdir()
     dut_image.write_bytes(b"dut image")
     tester_image.write_bytes(b"tester image")
 

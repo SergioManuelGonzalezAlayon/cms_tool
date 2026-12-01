@@ -897,6 +897,12 @@ class CMSBench:
             if len(jobs) != 1:
                 raise RuntimeError(f"CUSTOM config selected {len(jobs)} jobs; expected exactly one")
             config_data = request.selector.custom_config_data or {}
+            firmware_role = str(
+                config_data.get("test", {}).get("dcdc_mode") or jobs[0].firmware_role
+            ).strip().lower()
+            dut_variant = firmware_source["dut_variants"].get(firmware_role)
+            if not isinstance(dut_variant, dict):
+                raise RuntimeError("CUSTOM config has no supported CMS firmware role")
             snapshot_path = runtime_dir / "firmware" / "custom_config_snapshot.json"
             _write_custom_config_snapshot(snapshot_path, request.selector.custom_config_data)
             job = replace(
@@ -905,6 +911,9 @@ class CMSBench:
                 cfg_arg=str(snapshot_path.resolve()),
                 mode="one_factor",
                 supply_v=config_data.get("hw", {}).get("supply_v", ""),
+                firmware_role=firmware_role,
+                dut_image=str(dut_variant["image"]),
+                dut_image_sha256=str(dut_variant["sha256"]),
                 config_hash=hashlib.sha256(snapshot_path.read_bytes()).hexdigest(),
             )
             if not job.firmware_role:
@@ -1100,6 +1109,7 @@ class CMSBench:
             line = (
                 "CMS differential firmware selected: "
                 f"version={session.variant} role={role_image.role} "
+                f"project={role_image.project_name} "
                 f"image={active_image} "
                 f"sha256={observed_sha256} expected_sha256={role_image.image.sha256}"
             )

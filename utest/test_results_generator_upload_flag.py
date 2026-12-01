@@ -79,7 +79,7 @@ def test_cms_config_fixture_copies_differential_variant(tmp_path, monkeypatch):
     config_path = Path("tests/configs/ble/beacon/default.json")
     config_path.parent.mkdir(parents=True)
     config_path.write_text(
-        json.dumps({"firmware": {"dut_slcp": "apps/ncp_ble_dut_dcdc.slcp"}}),
+        json.dumps({"test": {"name": "default"}, "hw": {"supply_v": 3.3}}),
         encoding="utf-8",
     )
     runtime_path = tmp_path / "cms_bench_runtime.json"
@@ -96,7 +96,10 @@ def test_cms_config_fixture_copies_differential_variant(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     metadata_path = tmp_path / "cms_fw_metadata.json"
-    metadata_path.write_text(json.dumps({"variant": "version1"}), encoding="utf-8")
+    metadata_path.write_text(
+        json.dumps({"firmware": {"variant": "version1"}}),
+        encoding="utf-8",
+    )
 
     class RequestConfig:
         def getoption(self, option):
