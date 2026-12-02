@@ -439,7 +439,7 @@ class JoulescopeConfig:
     signals: str = "i,r,0,1"
     duration: str | float = 1
     frequency: int = 1_000_000
-    open_mode: str = "defaults"
+    open_mode: str = "restore"
     vref: str = "external"
     post_process: str = "profile"
     irange: str = "18 mA"
