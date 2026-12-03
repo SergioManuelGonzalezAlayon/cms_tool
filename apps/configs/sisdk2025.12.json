@@ -20,7 +20,7 @@
         "dut_no_dcdc": {
           "slc_options": [
             "--with",
-            "bluetooth_feature_pawr_advertiser,bluetooth_feature_pawr_sync,bluetooth_feature_sync_scanner,wake_lock"
+            "bluetooth_feature_pawr_advertiser,bluetooth_feature_pawr_sync,bluetooth_feature_sync_scanner,sl_radioprs:RX:TX,wake_lock"
           ],
           "configuration": {
             "SL_DEVICE_INIT_DCDC_ENABLE": 0,
