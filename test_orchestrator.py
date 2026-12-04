@@ -352,6 +352,7 @@ def expand_default_dut_variants(
                 replace(
                     job,
                     firmware_role=mode,
+                    supply_v=1.8 if mode == "no_dcdc" else job.supply_v,
                     dut_image=str(variant_metadata.get("image") or job.dut_image),
                     dut_image_sha256=str(
                         variant_metadata.get("sha256") or job.dut_image_sha256

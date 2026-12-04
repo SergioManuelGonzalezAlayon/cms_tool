@@ -199,6 +199,9 @@ def Config(request: pytest.FixtureRequest) -> dict:
             )
         fw["firmware_role"] = dut_role
 
+    if cfg_path.name == "default.json" and fw.get("firmware_role") == "no_dcdc":
+        cfg_data.setdefault("hw", {})["supply_v"] = 1.8
+
     cfg_data["firmware"] = fw
     return cfg_data
 
