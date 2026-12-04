@@ -3,8 +3,8 @@
         "name": "default"
     },
     "advertiser": {
-        "interval": 200,
-        "payload": 18,
+        "interval": 1000,
+        "payload": 31,
         "phy": "1m",
         "tx_power": 0
     },
@@ -13,12 +13,7 @@
         "window": 50,
         "phy": "1m"
     },
-    "firmware": {
-        "dut_slcp": "apps/ncp_ble_dut_dcdc.slcp",
-        "tester_slcp": "apps/ncp_ble_tester.slcp",
-        "board": "brd4182a"
-    },
     "hw": {
-        "supply_v": 3.0
+        "supply_v": 3.3
     }
 }

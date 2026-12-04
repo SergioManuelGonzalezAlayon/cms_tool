@@ -21,8 +21,7 @@ def _job(name: str) -> orchestrator.Job:
         cfg_arg=f"beacon/{name}.json",
         mode="default",
         partition="default",
-        dut_slcp="dut.slcp",
-        tester_slcp="tester.slcp",
+        firmware_role="dcdc",
         board="brd4187c",
         supply_v=3.0,
         config_hash=f"hash-{name}",
@@ -671,6 +670,92 @@ def test_build_jobs_filters_generated_configs_by_declared_variable_value(tmp_pat
     )
 
 
+def test_build_jobs_selects_all_and_only_configs_for_filter_config_path(
+    tmp_path, monkeypatch
+):
+    config_root = tmp_path / "configs"
+    feature_dir = config_root / "ble" / "conn_central"
+    sweep_dir = feature_dir / "full_sweep" / "dcdc"
+    sweep_dir.mkdir(parents=True)
+    (feature_dir / "parameters.json").write_text(
+        json.dumps(
+            {
+                "parameters": [
+                    {
+                        "name": "phy",
+                        "values": ["coded", "1m", "2m"],
+                        "filter_config_path": "connection.phy",
+                        "config_paths": [
+                            "advertiser.phy",
+                            "scanner.phy",
+                            "connection.phy",
+                        ],
+                        "config_path_values": {
+                            "advertiser.phy": {
+                                "coded": "coded",
+                                "1m": "1m",
+                                "2m": "1m",
+                            },
+                            "scanner.phy": {
+                                "coded": "coded",
+                                "1m": "1m",
+                                "2m": "1m",
+                            },
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    configs = {
+        "case_1m.json": "1m",
+        "case_2m_a.json": "2m",
+        "case_2m_b.json": "2m",
+    }
+    for name, connection_phy in configs.items():
+        (sweep_dir / name).write_text(
+            json.dumps(
+                {
+                    "advertiser": {"phy": "1m"},
+                    "scanner": {"phy": "1m"},
+                    "connection": {"phy": connection_phy},
+                }
+            ),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(orchestrator, "CONFIG_ROOT", config_root)
+
+    jobs = orchestrator.build_jobs(
+        [config_root],
+        mode="full_sweep",
+        feature_filters={"conn_central"},
+        partition_filters=set(),
+        variable_filters=orchestrator.parse_variable_filters(["phy=2m"]),
+    )
+
+    assert {job.cfg_arg for job in jobs} == {
+        "full_sweep/dcdc/case_2m_a.json",
+        "full_sweep/dcdc/case_2m_b.json",
+    }
+
+
+def test_conn_central_full_sweep_phy_2m_selects_exactly_2500_configs():
+    jobs = orchestrator.build_jobs(
+        [orchestrator.CONFIG_ROOT],
+        mode="full_sweep",
+        feature_filters={"conn_central"},
+        partition_filters=set(),
+        variable_filters=orchestrator.parse_variable_filters(["phy=2m"]),
+    )
+
+    assert len(jobs) == 2500
+    assert all(
+        orchestrator.load_json(job.config_path)["connection"]["phy"] == "2m"
+        for job in jobs
+    )
+
+
 def test_build_jobs_variable_filters_use_declared_option_mappings(tmp_path, monkeypatch):
     config_root = tmp_path / "configs"
     feature_dir = config_root / "ble" / "beacon"
@@ -682,10 +767,10 @@ def test_build_jobs_variable_filters_use_declared_option_mappings(tmp_path, monk
                     {
                         "name": "dcdc",
                         "values": ["On", "Off"],
-                        "config_path": "firmware.dut_slcp",
+                        "config_path": "test.dcdc_mode",
                         "options": {
-                            "On": "apps/ncp_ble_dut_dcdc.slcp",
-                            "Off": "apps/ncp_ble_dut.slcp",
+                            "On": "dcdc",
+                            "Off": "no_dcdc",
                         },
                     }
                 ]
@@ -694,11 +779,11 @@ def test_build_jobs_variable_filters_use_declared_option_mappings(tmp_path, monk
         encoding="utf-8",
     )
     (feature_dir / "dcdc.json").write_text(
-        '{"firmware":{"dut_slcp":"apps/ncp_ble_dut_dcdc.slcp"}}\n',
+        '{"test":{"dcdc_mode":"dcdc"}}\n',
         encoding="utf-8",
     )
     (feature_dir / "no_dcdc.json").write_text(
-        '{"firmware":{"dut_slcp":"apps/ncp_ble_dut.slcp"}}\n',
+        '{"test":{"dcdc_mode":"no_dcdc"}}\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(orchestrator, "CONFIG_ROOT", config_root)
@@ -967,6 +1052,39 @@ def test_orchestrator_retries_retryable_startup_return_code(tmp_path, monkeypatc
     assert records[-1]["retry_count"] == 1
 
 
+def test_orchestrator_cancellation_finishes_active_job_without_retry_or_next_job(
+    tmp_path,
+    monkeypatch,
+):
+    jobs = [_job("first"), _job("second")]
+    results_log = tmp_path / "orchestrator_results.jsonl"
+    cancel_request_file = tmp_path / "cancel_requested"
+    executed = []
+
+    def fake_run_job(job, pytest_args, junit_path, *, include_junit_logs=False):
+        executed.append(job.job_id)
+        cancel_request_file.write_text("cancel\n", encoding="utf-8")
+        return RETRYABLE_STARTUP_EXIT_CODE, 0.01
+
+    monkeypatch.setattr(orchestrator, "build_jobs", lambda *args, **kwargs: jobs)
+    monkeypatch.setattr(orchestrator, "run_job", fake_run_job)
+
+    exit_code = orchestrator.main(
+        [
+            "--results-log",
+            str(results_log),
+            "--cancel-request-file",
+            str(cancel_request_file),
+        ]
+    )
+
+    assert exit_code == orchestrator.CANCELLATION_EXIT_CODE
+    assert executed == [jobs[0].job_id]
+    records = [json.loads(line) for line in results_log.read_text(encoding="utf-8").splitlines()]
+    assert [record["record_type"] for record in records] == ["job_started", "job_completed"]
+    assert records[-1]["retry_count"] == 0
+
+
 def test_orchestrator_stops_after_retryable_startup_retry_budget(tmp_path, monkeypatch):
     job = _job("default")
     results_log = tmp_path / "orchestrator_results.jsonl"
@@ -1002,7 +1120,8 @@ def test_orchestrated_job_does_not_write_configured_global_junit(tmp_path, monke
     )
     (tmp_path / "conftest.py").write_text(
         "def pytest_addoption(parser):\n"
-        "    parser.addoption('--cfg')\n",
+        "    parser.addoption('--cfg')\n"
+        "    parser.addoption('--cms-dut-role')\n",
         encoding="utf-8",
     )
     test_file = tmp_path / "test_sample.py"
@@ -1069,7 +1188,7 @@ def test_cms_orchestrator_rejects_forwarded_pytest_cfg(tmp_path, monkeypatch, ca
     assert "CMS orchestrator runs must use --exact-config" in output
 
 
-def test_cms_orchestrator_keeps_variant_identity_out_of_pytest_arguments() -> None:
+def test_cms_orchestrator_suppresses_database_upload_for_paired_variants() -> None:
     parsed, _ = orchestrator.parse_args_with_pytest(
         [
             "--cms-runtime-config",
@@ -1078,6 +1197,7 @@ def test_cms_orchestrator_keeps_variant_identity_out_of_pytest_arguments() -> No
             "cms_fw_metadata.json",
             "--variant",
             "version1",
+            "--upload-results-to-database",
         ]
     )
 
@@ -1086,4 +1206,14 @@ def test_cms_orchestrator_keeps_variant_identity_out_of_pytest_arguments() -> No
         "cms_bench_runtime.json",
         "--cms-fw-metadata",
         "cms_fw_metadata.json",
+    ]
+
+
+def test_cms_orchestrator_forwards_database_upload_opt_in_for_ordinary_runs() -> None:
+    parsed, _ = orchestrator.parse_args_with_pytest(
+        ["--upload-results-to-database"]
+    )
+
+    assert orchestrator.cms_pytest_args(parsed) == [
+        "--upload-results-to-database"
     ]

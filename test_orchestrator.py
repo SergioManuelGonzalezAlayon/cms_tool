@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +25,7 @@ from cms_variable_filters import (
     validate_variable_filters,
 )
 from utils.bgapi_utils import RETRYABLE_STARTUP_EXIT_CODE
+from utils.config_loader import load_effective_config
 
 
 # This is an executable application module, not a pytest test module.
@@ -36,6 +37,8 @@ CONFIG_ROOT = REPO_ROOT / "tests" / "configs"
 RESULTS_DIR = REPO_ROOT / "artifacts" / "orchestrator"
 DEFAULT_RESULTS_LOG = RESULTS_DIR / "results.jsonl"
 TEST_RETRY_COUNT = 3
+CANCELLATION_EXIT_CODE = 130
+DUT_FIRMWARE_ROLES = ("dcdc", "no_dcdc")
 
 
 @dataclass(frozen=True)
@@ -47,10 +50,9 @@ class Job:
     cfg_arg: str
     mode: str
     partition: str
-    dut_slcp: str
-    tester_slcp: str
     board: str
     supply_v: float | int | str
+    firmware_role: str = ""
     dut_image: str = ""
     tester_image: str = ""
     dut_image_sha256: str = ""
@@ -63,10 +65,21 @@ class Job:
     measurement_created_at: str = ""
     variant: str = ""
     variable_filters: tuple[VariableFilter, ...] = ()
+    sample_index: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.sample_index) is not int or self.sample_index < 0:
+            raise ValueError("sample_index must be a non-negative integer")
 
     @property
     def job_id(self) -> str:
-        return f"{self.nodeid}|{self.cfg_arg}"
+        identity = f"{self.nodeid}|{self.cfg_arg}"
+        parts = [identity]
+        if self.firmware_role:
+            parts.append(self.firmware_role)
+        if self.sample_index:
+            parts.append(f"sample-{self.sample_index:03d}")
+        return "|".join(parts)
 
 
 def load_json(path: Path) -> dict:
@@ -180,10 +193,16 @@ def build_jobs(
     partition_filters: set[str],
     exact_config: str = "",
     cms_metadata_path: str = "",
+    firmware_source: dict | None = None,
     variable_filters: tuple[VariableFilter, ...] = (),
 ) -> list[Job]:
     cms_metadata = cms_execution_metadata(cms_metadata_path)
     cms_firmware = cms_metadata.get("firmware", {})
+    runtime_firmware = (
+        {}
+        if cms_metadata_path or firmware_source is not None
+        else load_effective_config(role="runtime").get("firmware", {})
+    )
     requested_selector = cms_metadata.get("request", {}).get("selector", {})
     requested_config_hash = str(requested_selector.get("config_hash", ""))
     measurement_identity = cms_metadata.get("identity", {})
@@ -191,6 +210,10 @@ def build_jobs(
     for parameter_file in discover_parameter_files(targets):
         config_dir = parameter_file.parent
         suite, feature, nodeid = infer_nodeid(config_dir)
+        # Firmware smoke validates BGAPI startup but does not produce measurements.
+        # Run it only when the caller explicitly selects the feature.
+        if feature == "firmware_smoke" and feature not in feature_filters:
+            continue
         if feature_filters and feature not in feature_filters:
             continue
 
@@ -221,10 +244,28 @@ def build_jobs(
                 if not matches_filters:
                     continue
 
-            firmware = config.get("firmware", {})
+            firmware = (
+                firmware_source
+                if firmware_source is not None
+                else cms_firmware
+                if cms_metadata_path
+                else runtime_firmware
+            )
             hw = config.get("hw", {})
-            dut_slcp = str(cms_firmware.get("dut_slcp") or firmware.get("dut_slcp", ""))
-            tester_slcp = str(cms_firmware.get("tester_slcp") or firmware.get("tester_slcp", ""))
+            firmware_role = str(
+                config.get("test", {}).get("dcdc_mode")
+                or firmware.get("firmware_role", "")
+            ).strip().lower()
+            if firmware_role and firmware_role not in DUT_FIRMWARE_ROLES:
+                raise ValueError(f"unsupported firmware role: {firmware_role}")
+            dut_variants = firmware.get("dut_variants", {})
+            variant_metadata = (
+                dut_variants.get(firmware_role, {})
+                if firmware_role and isinstance(dut_variants, dict)
+                else {}
+            )
+            if not isinstance(variant_metadata, dict):
+                variant_metadata = {}
             config_hash = sha256_file(config_path)
             if (
                 requested_config_hash
@@ -244,25 +285,81 @@ def build_jobs(
                     cfg_arg=cfg_argument(config_path, config_dir),
                     mode=job_mode,
                     partition=partition,
-                    dut_slcp=dut_slcp,
-                    tester_slcp=tester_slcp,
-                    board=str(cms_firmware.get("board") or firmware.get("board", "")),
+                    board=str(firmware.get("board", "")),
                     supply_v=hw.get("supply_v", ""),
-                    dut_image=str(cms_firmware.get("dut_image", "")),
-                    tester_image=str(cms_firmware.get("tester_image", "")),
-                    dut_image_sha256=str(cms_firmware.get("dut_image_sha256", "")),
-                    tester_image_sha256=str(cms_firmware.get("tester_image_sha256", "")),
+                    firmware_role=firmware_role,
+                    dut_image=str(
+                        variant_metadata.get("image") or firmware.get("dut_image", "")
+                    ),
+                    tester_image=str(firmware.get("tester_image", "")),
+                    dut_image_sha256=str(
+                        variant_metadata.get("sha256")
+                        or firmware.get("dut_image_sha256", "")
+                    ),
+                    tester_image_sha256=str(firmware.get("tester_image_sha256", "")),
                     cms_fw_metadata=cms_metadata_path,
                     config_hash=config_hash,
                     requested_config_hash=requested_config_hash,
                     measurement_id=str(measurement_identity.get("measurement_id", "")),
                     run_name=str(measurement_identity.get("run_name", "")),
                     measurement_created_at=str(measurement_identity.get("created_at", "")),
-                    variant=str(cms_firmware.get("variant", "")),
+                    variant=str(firmware.get("variant", "")),
                     variable_filters=variable_filters,
                 )
             )
     return sorted(jobs, key=job_sort_key)
+
+
+def expand_default_dut_variants(
+    jobs: list[Job],
+    *,
+    firmware_variants: dict | None = None,
+) -> list[Job]:
+    """Add one default BLE job for each supported DUT application mode."""
+
+    expanded: list[Job] = []
+    for job in jobs:
+        if job.suite != "ble" or job.mode != "default":
+            expanded.append(job)
+            continue
+
+        cms_variants = firmware_variants if firmware_variants is not None else {}
+        if firmware_variants is None and job.cms_fw_metadata:
+            cms_variants = cms_firmware_metadata(job.cms_fw_metadata).get("dut_variants", {})
+            if not isinstance(cms_variants, dict):
+                cms_variants = {}
+        if not cms_variants:
+            expanded.append(job)
+            continue
+
+        missing_modes = [
+            mode
+            for mode in DUT_FIRMWARE_ROLES
+            if not isinstance(cms_variants.get(mode), dict)
+            or not cms_variants[mode].get("image")
+            or not cms_variants[mode].get("sha256")
+        ]
+        if missing_modes:
+            raise ValueError(
+                "firmware metadata is missing default DUT variant image/hash data: "
+                + ", ".join(missing_modes)
+            )
+        for mode in DUT_FIRMWARE_ROLES:
+            variant_metadata = cms_variants.get(mode, {})
+            if not isinstance(variant_metadata, dict):
+                variant_metadata = {}
+            expanded.append(
+                replace(
+                    job,
+                    firmware_role=mode,
+                    supply_v=1.8 if mode == "no_dcdc" else job.supply_v,
+                    dut_image=str(variant_metadata.get("image") or job.dut_image),
+                    dut_image_sha256=str(
+                        variant_metadata.get("sha256") or job.dut_image_sha256
+                    ),
+                )
+            )
+    return sorted(expanded, key=job_sort_key)
 
 
 def validate_variable_filters_for_targets(
@@ -312,9 +409,8 @@ def voltage_sort_value(value):
 def job_sort_key(job: Job):
     return (
         job.suite,
+        job.firmware_role,
         job.feature,
-        job.dut_slcp,
-        job.tester_slcp,
         job.board,
         job.partition,
         voltage_sort_value(job.supply_v),
@@ -386,6 +482,10 @@ def result_artifact_paths(job: Job) -> dict[str, Path]:
     else:
         output_dir = artifact_root / job.suite / job.feature / "one_factor"
     artifact_stem = f"{_artifact_component(job.feature)}_{_artifact_component(Path(job.cfg_arg).stem)}"
+    if job.firmware_role:
+        artifact_stem += f"_{_artifact_component(job.firmware_role)}"
+    if job.sample_index:
+        artifact_stem += f"_sample_{job.sample_index:03d}"
     return {
         "result_json": output_dir / f"{artifact_stem}_result.json",
         "upload_status": output_dir / f"{artifact_stem}_upload_status.json",
@@ -429,15 +529,32 @@ def result_tracking_for_job(job: Job, started_at_ns: int) -> dict[str, object]:
     return tracking
 
 
-def aggregate_junit_reports(report_paths: list[Path], output_path: Path) -> Path:
-    """Combine per-job pytest reports into one campaign-level JUnit document."""
+def aggregate_junit_reports(
+    report_paths: list[Path],
+    output_path: Path,
+    *,
+    jobs_by_report: dict[Path, Job] | None = None,
+) -> Path:
+    """Combine job reports under feature suites in their planned order."""
 
-    aggregate = ET.Element("testsuites", {"name": "CMS Bench pytest tests"})
+    aggregate = ET.Element("testsuites", {"name": "CMS Bench campaign"})
     totals = {name: 0 for name in ("tests", "errors", "failures", "skipped")}
+    feature_suites: dict[str, ET.Element] = {}
+    feature_totals: dict[str, dict[str, int]] = {}
+    feature_times: dict[str, float] = {}
     total_time = 0.0
-    for report_path in sorted(report_paths):
+    for report_path in report_paths:
         if not report_path.is_file():
             continue
+        job = jobs_by_report.get(report_path) if jobs_by_report is not None else None
+        feature = (job.feature if job is not None else "").strip() or "unknown"
+        feature_suite = feature_suites.get(feature)
+        if feature_suite is None:
+            feature_suite = ET.SubElement(aggregate, "testsuite", {"name": feature})
+            feature_suites[feature] = feature_suite
+            feature_totals[feature] = {name: 0 for name in totals}
+            feature_times[feature] = 0.0
+
         report_root = ET.parse(report_path).getroot()
         suites = (
             [report_root]
@@ -445,11 +562,26 @@ def aggregate_junit_reports(report_paths: list[Path], output_path: Path) -> Path
             else list(report_root.findall("testsuite"))
         )
         for suite in suites:
-            suite.set("cms_report", report_path.name)
-            aggregate.append(suite)
             for name in totals:
-                totals[name] += int(suite.attrib.get(name, "0") or 0)
-            total_time += float(suite.attrib.get("time", "0") or 0.0)
+                count = int(suite.attrib.get(name, "0") or 0)
+                totals[name] += count
+                feature_totals[feature][name] += count
+            suite_time = float(suite.attrib.get("time", "0") or 0.0)
+            total_time += suite_time
+            feature_times[feature] += suite_time
+
+            for testcase in suite.findall(".//testcase"):
+                testcase.set("cms_report", report_path.name)
+                testcase.set(
+                    "cms_config",
+                    job.cfg_arg if job is not None else report_path.stem,
+                )
+                feature_suite.append(testcase)
+
+    for feature, feature_suite in feature_suites.items():
+        for name, value in feature_totals[feature].items():
+            feature_suite.set(name, str(value))
+        feature_suite.set("time", f"{feature_times[feature]:.6f}")
 
     for name, value in totals.items():
         aggregate.set(name, str(value))
@@ -518,7 +650,7 @@ def write_job_plan(results_log: Path, jobs: list[Job]) -> Path:
     return plan_path
 
 
-def load_job_plan(plan_path: Path) -> list[Job]:
+def load_job_plan(plan_path: Path, *, cms_metadata_path: str = "") -> list[Job]:
     """Load a previously frozen job plan without rediscovering configuration files."""
     try:
         payload = load_json(plan_path)
@@ -539,6 +671,12 @@ def load_job_plan(plan_path: Path) -> list[Job]:
                 VariableFilter(name=str(item["name"]), value=str(item["value"]))
                 for item in record.get("variable_filters", [])
             )
+            firmware_role = str(record.get("firmware_role", ""))
+            sample_index = record.get("sample_index", 0)
+            if type(sample_index) is not int or sample_index < 0:
+                raise ValueError("job sample_index must be a non-negative integer")
+            if firmware_role and firmware_role not in DUT_FIRMWARE_ROLES:
+                raise ValueError("job has an unsupported firmware_role")
             job = Job(
                 suite=str(record["suite"]),
                 feature=str(record["feature"]),
@@ -547,14 +685,19 @@ def load_job_plan(plan_path: Path) -> list[Job]:
                 cfg_arg=str(record["cfg_arg"]),
                 mode=str(record["mode"]),
                 partition=str(record["partition"]),
-                dut_slcp=str(record["dut_slcp"]),
-                tester_slcp=str(record["tester_slcp"]),
                 board=str(record["board"]),
                 supply_v=record["supply_v"],
+                firmware_role=firmware_role,
+                dut_image=str(record.get("dut_image", "")),
+                tester_image=str(record.get("tester_image", "")),
+                dut_image_sha256=str(record.get("dut_image_sha256", "")),
+                tester_image_sha256=str(record.get("tester_image_sha256", "")),
+                cms_fw_metadata=cms_metadata_path,
                 config_hash=str(record["config_hash"]),
                 requested_config_hash=str(record.get("requested_config_hash", "")),
                 variant=str(record.get("variant", "")),
                 variable_filters=filters,
+                sample_index=sample_index,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"job plan contains an invalid job at ordinal {ordinal}") from exc
@@ -651,11 +794,12 @@ def print_plan(jobs: list[Job], *, colors: ColorFormatter | None = None) -> None
     print(f"{colors.color('Planned jobs', 'heading')}: {len(jobs)}")
     last_group = None
     for index, job in enumerate(jobs, start=1):
-        group = (job.feature, job.dut_slcp, job.partition, job.supply_v)
+        group = (job.feature, job.firmware_role, job.partition, job.supply_v)
         if group != last_group:
             print(
-                f"\n{colors.color(f'[{job.feature}]', 'heading')} dut={job.dut_slcp or '-'} "
-                f"tester={job.tester_slcp or '-'} board={job.board or '-'} "
+                f"\n{colors.color(f'[{job.feature}]', 'heading')} "
+                f"role={job.firmware_role or '-'} "
+                f"board={job.board or '-'} "
                 f"partition={job.partition or '-'} v={job.supply_v}"
             )
             last_group = group
@@ -705,6 +849,10 @@ def run_job(
         "log_cli=true",
         "--log-cli-level=INFO",
     ]
+    if job.firmware_role:
+        cmd.extend(["--cms-dut-role", job.firmware_role])
+    if job.sample_index:
+        cmd.extend(["--cms-sample-index", str(job.sample_index)])
     if include_junit_logs:
         cmd.extend(["-o", "junit_logging=all"])
     cmd.extend(pytest_args)
@@ -834,6 +982,11 @@ def parse_args_with_pytest(argv: list[str]) -> tuple[argparse.Namespace, list[st
         help="Execute the exact ordered jobs recorded in this previously frozen plan.",
     )
     parser.add_argument(
+        "--cancel-request-file",
+        default="",
+        help="Stop after the active pytest job when this file exists.",
+    )
+    parser.add_argument(
         "--variant",
         default="",
         help="Named firmware variant for a paired CMS campaign.",
@@ -861,7 +1014,7 @@ def cms_pytest_args(parsed: argparse.Namespace) -> list[str]:
         args.extend(["--cms-runtime-config", parsed.cms_runtime_config])
     if parsed.cms_fw_metadata:
         args.extend(["--cms-fw-metadata", parsed.cms_fw_metadata])
-    if parsed.upload_results_to_database:
+    if parsed.upload_results_to_database and not parsed.variant:
         args.append("--upload-results-to-database")
     if parsed.debug:
         args.append("--cms-debug")
@@ -902,13 +1055,15 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     pytest_args = [*cms_pytest_args(parsed), *pytest_args]
-
     if parsed.generate:
         run_config_manager(parsed.mode, targets)
 
     if parsed.job_plan:
         try:
-            jobs = load_job_plan(Path(parsed.job_plan))
+            jobs = load_job_plan(
+                Path(parsed.job_plan),
+                cms_metadata_path=parsed.cms_fw_metadata,
+            )
         except ValueError as exc:
             print(colors.color(str(exc), "failed"))
             return 2
@@ -922,6 +1077,11 @@ def main(argv: list[str] | None = None) -> int:
             cms_metadata_path=parsed.cms_fw_metadata,
             variable_filters=variable_filters,
         )
+        try:
+            jobs = expand_default_dut_variants(jobs)
+        except ValueError as exc:
+            print(colors.color(str(exc), "failed"))
+            return 2
     if not jobs:
         if variable_filters:
             filters_text = ", ".join(f"{item.name}={item.value}" for item in variable_filters)
@@ -942,8 +1102,25 @@ def main(argv: list[str] | None = None) -> int:
         job.job_id: junit_path_for_job(results_log, job, ordinal)
         for ordinal, job in enumerate(jobs, start=1)
     }
+    jobs_by_junit_path = {
+        junit_paths[job.job_id]: job
+        for job in jobs
+    }
     aggregate_junit_path = Path(parsed.aggregate_junit) if parsed.aggregate_junit else None
     include_junit_logs = aggregate_junit_path is not None
+
+    def cancellation_requested() -> bool:
+        return bool(parsed.cancel_request_file and Path(parsed.cancel_request_file).is_file())
+
+    def exit_for_cancellation() -> int:
+        print(colors.color("Cancellation requested; no more pytest jobs will be scheduled.", "warning"))
+        if aggregate_junit_path is not None:
+            aggregate_junit_reports(
+                list(junit_paths.values()),
+                aggregate_junit_path,
+                jobs_by_report=jobs_by_junit_path,
+            )
+        return CANCELLATION_EXIT_CODE
 
     if parsed.resume:
         done = completed_job_ids(results_log)
@@ -958,6 +1135,8 @@ def main(argv: list[str] | None = None) -> int:
 
     failures = 0
     for job in jobs:
+        if cancellation_requested():
+            return exit_for_cancellation()
         ordinal, total_jobs = planned_positions[job.job_id]
         junit_path = junit_paths[job.job_id]
         print(
@@ -981,6 +1160,7 @@ def main(argv: list[str] | None = None) -> int:
         while (
             returncode == RETRYABLE_STARTUP_EXIT_CODE
             and retry_count < TEST_RETRY_COUNT
+            and not cancellation_requested()
         ):
             retry_count += 1
             append_result(
@@ -1032,20 +1212,31 @@ def main(argv: list[str] | None = None) -> int:
             failures += 1
             print(
                 colors.color(
-                    f"Failed {ordinal}/{total_jobs}: {job.cfg_arg} returncode={returncode}",
+                    f"Failed {ordinal}/{total_jobs}: {job.cfg_arg}",
                     "failed",
                 )
             )
             if parsed.max_fail and failures >= parsed.max_fail:
                 print(colors.color(f"Stopping early after {failures} failure(s).", "warning"))
                 if aggregate_junit_path is not None:
-                    aggregate_junit_reports(list(junit_paths.values()), aggregate_junit_path)
+                    aggregate_junit_reports(
+                        list(junit_paths.values()),
+                        aggregate_junit_path,
+                        jobs_by_report=jobs_by_junit_path,
+                    )
                 return 1
         else:
             print(colors.color(f"Passed {ordinal}/{total_jobs}: {job.cfg_arg}", "passed"))
 
+        if cancellation_requested():
+            return exit_for_cancellation()
+
     if aggregate_junit_path is not None:
-        aggregate_junit_reports(list(junit_paths.values()), aggregate_junit_path)
+        aggregate_junit_reports(
+            list(junit_paths.values()),
+            aggregate_junit_path,
+            jobs_by_report=jobs_by_junit_path,
+        )
     return 1 if failures else 0
 
 

@@ -1,5 +1,5 @@
 from collections import deque
-from importlib import import_module
+from importlib import import_module, reload
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import json
@@ -17,7 +17,7 @@ import instruments.joulescope.read_pyjoulescope_driver as driver_module
 import pipeline.streaming as streaming
 import results_generator as result_generation
 from algorithms.single_pattern_analysis import SinglePatternCurrentProfileAnalyzer
-from joulescope_interface import WakePinJoulescope
+from joulescope_interface import JoulescopeConfig, WakePinJoulescope
 from pipeline.sequential import AnalysisConfig, OutputConfig, ProfileResult
 from results_generator import StreamingProfileConfig
 
@@ -216,6 +216,8 @@ def session_source(monkeypatch, output):
         duration=1.0,
         frequency=SAMPLE_RATE,
         open_mode="defaults",
+        vref=JoulescopeConfig().vref,
+        irange=JoulescopeConfig().irange,
     )
     js.create_driver()
     js.open_devices()
@@ -227,6 +229,37 @@ def session_source(monkeypatch, output):
         yield js, driver, reads
     finally:
         js.close_driver()
+
+
+def test_streaming_session_uses_external_vref_and_18ma_irange_defaults(
+    monkeypatch, session_source,
+):
+    js, _driver, _reads = session_source
+    captured = {}
+    result = SimpleNamespace(
+        consolidated_csv=None,
+        deep_dive_csv=None,
+        html_report=None,
+        outlier_plot=None,
+        event_stats={},
+        interval_stats={},
+        subevent_stats={},
+    )
+
+    class CaptureSession:
+        def __init__(self, *, capture, **_kwargs):
+            captured["capture"] = capture
+
+        def run(self, on_progress=None):
+            return result
+
+    monkeypatch.setattr(streaming, "StreamingPowerProfileSession", CaptureSession)
+
+    assert JoulescopeConfig().vref == "external"
+    assert JoulescopeConfig().irange == "18 mA"
+    assert js.startPowerProfilingSession(0.01) is result
+    assert captured["capture"].vref == "external"
+    assert captured["capture"].irange == "18 mA"
 
 
 @pytest.fixture
@@ -366,7 +399,49 @@ def ble_support(monkeypatch):
     with monkeypatch.context() as imports:
         imports.setitem(sys.modules, "conftest", support)
         ble = import_module("ble")
+        ble = reload(ble)
     return ble, support
+
+
+def test_dut_scan_sync_uses_injected_pawr_config(monkeypatch, ble_support):
+    ble, _support = ble_support
+    dut = MagicMock()
+    dut.bt.sync_scanner.set_sync_parameters.return_value = SimpleNamespace(result=0)
+    dut.bt.sync_scanner.open.return_value = SimpleNamespace(result=0, sync=23)
+    dut.bt.pawr_sync.set_sync_subevents.return_value = SimpleNamespace(result=0)
+    opened_event = SimpleNamespace(
+        sync=23,
+        address="target",
+        address_type=0,
+        adv_sid=2,
+    )
+    closed_event = SimpleNamespace(sync=23)
+
+    def check_event(_dut, event_class, event_name, *_args, **_kwargs):
+        if (event_class, event_name) == ("pawr_sync", "opened"):
+            return opened_event
+        return closed_event
+
+    monkeypatch.setattr(ble, "bgapi_check_event", check_event)
+    config = {"sync": {"timeout": 250}, "pawr": {"num_subevents": 1}}
+    pawr_config = ble.PAWRConfigType(num_subevents=3)
+    fixture = ble.DUTScanSync.__wrapped__(dut, config, pawr_config)
+    start = next(fixture)
+
+    assert start(
+        address="target",
+        address_type=0,
+        adv_sid=2,
+        timeout=250,
+        reporting_mode=0,
+    ) == 23
+    dut.bt.pawr_sync.set_sync_subevents.assert_called_once_with(
+        23,
+        bytes((0, 1, 2)),
+    )
+
+    with pytest.raises(StopIteration):
+        next(fixture)
 
 
 def _profile_request(test_name, cfg="custom.json", metadata=None):
@@ -391,15 +466,16 @@ def _begin_profile_context(monkeypatch, support, request, js, *, config_data=Non
 
 
 @pytest.mark.parametrize(("test_name", "expected_duration"), [
-    ("test_legacy_beacon", 2.0),
-    ("test_beacon", 2.0),
-    ("test_legacy_conn_adv", 2.0),
-    ("test_conn_adv", 2.0),
-    ("test_conn_central", 1.0),
-    ("test_conn_peripheral", 1.0),
-    ("test_scanner", 1.0),
-    ("test_PAwR_per", 2.0),
-    ("test_PAwR_obs", 2.0),
+    # Eleven events provide ten complete intervals for each profile.
+    ("test_legacy_beacon", 2.2),
+    ("test_beacon", 2.2),
+    ("test_legacy_conn_adv", 2.2),
+    ("test_conn_adv", 2.2),
+    ("test_conn_central", 1.1),
+    ("test_conn_peripheral", 1.1),
+    ("test_scanner", 1.1),
+    ("test_PAwR_per", 2.4638625),
+    ("test_PAwR_obs", 2.4638625),
 ])
 def test_ble_callers_only_pass_duration_using_existing_capture_context(
     monkeypatch, tmp_path, ble_support, test_name, expected_duration,
@@ -431,6 +507,8 @@ def test_ble_callers_only_pass_duration_using_existing_capture_context(
         "ConnectBLEDevices": MagicMock(return_value=(
             None, None, SimpleNamespace(max_interval=80),
         )),
+        "Config": {"pawr": {"interval": 223.9875}},
+        "PAWRConfig": ble.PAWRConfigType(interval=223.9875),
     }
     test = getattr(ble, test_name)
     kwargs = {name: values.get(name, MagicMock()) for name in signature(test).parameters}
@@ -443,7 +521,9 @@ def test_ble_callers_only_pass_duration_using_existing_capture_context(
     assert js.streaming_profile_config is None
     assert "StreamingProfileConfig" not in signature(test).parameters
     js.capture.assert_not_called()
-    js.startPowerProfilingSession.assert_called_once_with(expected_duration)
+    js.startPowerProfilingSession.assert_called_once()
+    assert js.startPowerProfilingSession.call_args.args[0] == pytest.approx(expected_duration)
+    assert not js.startPowerProfilingSession.call_args.kwargs
     feature = test_name.removeprefix("test_")
     assert isinstance(profile_config, StreamingProfileConfig)
     assert analysis.voltage_override == 3.0
@@ -561,10 +641,20 @@ def test_successful_session_teardown_writes_cms_result_json(
     assert payload["dataset"]["sdk_version"] == "test-sdk"
     assert payload["storage"]["cms_bench_id"] == "software-bench"
     metrics = payload["result_metric"]
-    assert metrics["avg_current_ma"] is None
-    assert metrics["peak_current_ma"] is None
-    assert metrics["metric_status"]["avg_current_ma"] == "unavailable_from_streaming_result"
-    assert metrics["metric_status"]["peak_current_ma"] == "unavailable_from_streaming_result"
+    assert metrics["avg_current_ma"] == pytest.approx(
+        result.event_stats["current"]["mean"]
+    )
+    assert metrics["peak_current_ma"] == pytest.approx(
+        result.event_stats["max_current"]["mean"]
+    )
+    assert (
+        metrics["metric_status"]["avg_current_ma"]
+        == "measured_from_streaming_event_current_mean"
+    )
+    assert (
+        metrics["metric_status"]["peak_current_ma"]
+        == "measured_from_streaming_event_max_current_mean"
+    )
     assert metrics["rx_current_ma"] is not None
     assert metrics["tx_current_ma"] is not None
     event_summary = next(row for row in payload["result_summary"] if row["meas_type"] == "Event")

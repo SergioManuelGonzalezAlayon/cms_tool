@@ -606,6 +606,7 @@ they must not be copied into a separate client runtime configuration file.
 | `daemon` | Remote daemon connection settings |
 | `target` | Target identity and SiSDK selection |
 | `build` | Firmware build output and bootloader project settings |
+| `artifactory` | Exact SiSDK release and build used with `cms BUILD --artifactory` |
 | `tools` | Optional explicit paths to local firmware build tools |
 
 The target section supports:
@@ -618,6 +619,26 @@ The target section supports:
 | `target.sisdk` | Selected SiSDK version |
 | `target.sisdk_package_path` | Optional explicit path to an unpacked SiSDK package; leave empty when using an installed-SDK resolver |
 
+The Artifactory section selects an exact downloaded SiSDK build:
+
+| Field | Purpose |
+| --- | --- |
+| `artifactory.version` | Artifactory release directory, such as `2026.12` |
+| `artifactory.build` | Numeric build directory for that release, such as `1357` |
+
+Set these values in `cms_client_config.json`, then run:
+
+```powershell
+uv run python .\cms_client.py build --artifactory
+```
+
+This downloads and prepares the configured archive under
+`.fw_build/sisdk/<version>/<build>/package`, then builds with that SDK. The
+Artifactory release (`2026.12`) can differ from the package version in the SDK's
+`.properties` file (for example, `2026.12.3`); the build records both. This mode
+ignores `target.sisdk_package_path` and cannot be combined with
+`--sdk-package-path`.
+
 The build section supports:
 
 | Field | Purpose |
@@ -625,12 +646,34 @@ The build section supports:
 | `build.root` | Local root for generated projects, firmware images, runtime XAPI, and build metadata |
 | `build.bootloader_slcp` | Bootloader `.slcp` project used by the firmware build |
 
-The diff section is required by `cms BUILD --diff`:
+The diff section contains local package paths for path-based `cms BUILD --diff`
+and release/build selections for `cms BUILD --diff --artifactory`:
 
 | Field | Purpose |
 | --- | --- |
 | `diff.sisdk_version1_path` | Unpacked SiSDK package used to build the `version1` firmware set |
 | `diff.sisdk_version2_path` | Unpacked SiSDK package used to build the `version2` firmware set |
+| `diff.sisdkv1` | Artifactory release for differential variant `version1` |
+| `diff.v1build` | Required Artifactory build number for `version1` |
+| `diff.sisdkv2` | Artifactory release for differential variant `version2` |
+| `diff.v2build` | Required Artifactory build number for `version2` |
+
+For `cms BUILD --diff --artifactory`, configure both SDK release values under
+`diff` or pass them on the command line. `diff.sisdkv1` and `diff.sisdkv2` are
+required for this mode, as are `diff.v1build` and `diff.v2build`. The matching
+command-line options override these values. If a requested build is unavailable,
+the latest available build for that release is selected and reported. A build
+number must be supplied; the command does not default to the latest build. An
+unavailable release is an error.
+
+```text
+cms BUILD --diff --artifactory --sisdkv1 2025.12 --v1build 1200 --sisdkv2 2026.12 --v2build 1357
+```
+
+`--sisdk2` is also accepted as an alias for `--sisdkv2`. If the requested build
+number is not present in Artifactory, the latest build for that same release is
+used. Local path-based `cms BUILD --diff` continues to use
+`diff.sisdk_version1_path` and `diff.sisdk_version2_path`.
 
 The build writes the resulting paired provenance to
 `<build.root>/diff_fw_data.json`. The older `sisdk_child_path` and
@@ -700,6 +743,36 @@ The app manager discovers installed SiSDK versions, resolves the requested SDK,
 trusts it with SLC, generates or upgrades SLCP projects, runs the CMake workflow,
 copies `sl_bt.xapi` into the build runtime directory, and writes build metadata.
 
+### SiSDK Build Selection and Provenance
+
+With `cms BUILD --artifactory`, `artifactory.version` and `artifactory.build`
+provide the configured release and build number. In an interactive terminal,
+the client shows that selection for confirmation. If you choose another build,
+it lists available releases and then the latest ten builds for the selected
+release. When a release is configured without a build number, the latest build
+for that release is resolved before confirmation. Non-interactive runs do not
+prompt and print the selection they use.
+
+Use `--sisdk-version` and `--build-number` (or `-bn`) to override the configured
+Artifactory selection and skip the prompt:
+
+```text
+cms BUILD --artifactory --sisdk-version 2026.12 --build-number 1357
+```
+
+Build metadata records the SDK package version separately from the Artifactory
+release and build, along with the source archive checksum. Per-app metadata
+records the selected app profile and effective device configuration. Regular
+build provenance is written to `fw_data.json`; differential builds retain each
+variant's package build number and provenance in its `fw_data.json` and in the
+paired `diff_fw_data.json`.
+
+Firmware artifacts are cached under
+`.fw_build/sisdk/<release>/<build>/firmware/<profile>/<fingerprint>/`. The
+cache manifest records its build inputs and hashes for the firmware files.
+Regular and differential builds share this cache, while keeping their
+`fw_data.json` and `diff_fw_data.json` provenance separate.
+
 ## Firmware Request Preparation
 
 `cms SEND_FW` prepares a `MeasurementRequest` in one of two ways:
@@ -708,14 +781,36 @@ copies `sl_bt.xapi` into the build runtime directory, and writes build metadata.
 2. Build a request from command-line arguments, `cms_client_config.json`, and
    `dev_config.json`.
 
-When no explicit image path is supplied, the client discovers built firmware
-under the configured build root. Current discovery looks for:
+To stage one exact cached SiSDK build, pass both selectors:
 
-| Role | Project names searched |
+```text
+cms SEND_FW --sisdk-version 2026.6 --build-number 3582
+```
+
+`-bn` is an alias for `--build-number`. The client reads the complete role set
+and runtime metadata from `.fw_build/sisdk/<release>/<build>/fw_data.json`, then
+checks the SDK identity, cached image hashes, `sl_bt.xapi` hash, and
+VCOM metadata before staging. A full `cms BUILD` writes this cache-level
+manifest after the DUT DCDC, DUT no-DCDC, tester, and bootloader artifacts are
+available.
+
+The release and build selectors must be supplied together. They cannot be
+combined with `--diff`, `--request-json`, explicit image paths, or
+`--build-root`. Without the selectors, `cms SEND_FW` continues to use the
+configured build root; with them, it selects from the repository SiSDK cache.
+
+When no explicit image path is supplied, the client reads the role, image path,
+and SHA-256 from `fw_data.json` under the configured build root. This keeps
+discovery bound to the build selected by that root instead of finding an older
+image in another project output directory.
+
+| Role | Manifest role selected |
 | --- | --- |
-| DUT | `ncp_ble_dut_dcdc`, then `ncp_ble_dut` |
-| Tester | `ncp_ble_tester` |
-| Bootloader | `bootloader-uart-bgapi` |
+| DUT | `dut_dcdc`, then `dut_no_dcdc` |
+| DUT with DCDC | `dut_dcdc` |
+| DUT without DCDC | `dut_no_dcdc` |
+| Tester | `tester` |
+| Bootloader | `bootloader` |
 
 The request includes:
 
@@ -745,8 +840,11 @@ The current CLI commands are:
 | `cms EXIT_CODES` | Print stable CLI exit-code meanings |
 | `cms TROUBLESHOOT` | Print troubleshooting guidance |
 | `cms BUILD` | Build local firmware through `apps/app_manager.py` |
+| `cms BUILD --artifactory` | Build with `artifactory.version` and `artifactory.build` from client config |
 | `cms BUILD --diff` | Build isolated `version1` and `version2` firmware roots |
+| `cms BUILD --diff --artifactory` | Build both configured SDK releases from Artifactory with required per-variant build numbers |
 | `cms SEND_FW` | Stage firmware and metadata on the daemon |
+| `cms SEND_FW --sisdk-version <release> --build-number <build>` | Stage verified firmware from one exact SiSDK cache build |
 | `cms SEND_FW --diff` | Stage the provenanced differential firmware pair |
 | `cms TEST` | Start a remote test, exact config, or variable-filtered campaign using the most recently staged firmware |
 | `cms CUSTOM` | Update a feature's mutable `custom.json` configuration |
@@ -900,8 +998,8 @@ distinguish a completed test failure from communication or protocol failures.
 | 5 | `CONNECTION_FAILURE` | The daemon is unreachable or a request timed out |
 | 6 | `PROTOCOL_MISMATCH` | The daemon protocol/version or response shape is incompatible |
 | 7 | `CLIENT_ERROR` | Another daemon, client, configuration, or operational error occurred, including an interrupted run after daemon restart |
-| 8 | `COMPARISON_DATA_FAILURE` | Differential evidence is missing, invalid, or contains comparison diagnostics |
-| 9 | `THRESHOLD_REGRESSION` | Differential comparison completed and exceeded a configured regression threshold |
+| 8 | `COMPARISON_DATA_FAILURE` | Differential evidence is missing, invalid, or contains unresolved comparison diagnostics, with no threshold regression reported |
+| 9 | `THRESHOLD_REGRESSION` | Differential comparison completed and exceeded a configured regression threshold; this takes precedence over comparison diagnostics |
 
 Errors are written to stderr. In particular, exit code 1 is reserved for a
 real completed test failure; daemon HTTP errors do not masquerade as failed

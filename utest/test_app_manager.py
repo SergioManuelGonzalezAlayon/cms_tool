@@ -2,12 +2,31 @@ import subprocess
 import argparse
 import json
 import shutil
+import zipfile
 from pathlib import Path
 
 import pytest
 
-from apps import app_manager
+from apps import app_manager, sisdk_manager
 from utils import config_loader
+
+
+def test_diff_metadata_missing_lock_and_pruned_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_manager, "DEFAULT_OUTPUT_ROOT", tmp_path / "cache")
+    archive = tmp_path / "sdk.zip"
+    with zipfile.ZipFile(archive, "w") as zipped:
+        zipped.writestr("sdk/simplicity_sdk.slcs", "sdk_version: 2026.6.2\n")
+    selection = app_manager.SDKSelection(path=tmp_path / "pruned", version="2026.6.2", source="artifactory", build_number="3270", archive_path=archive)
+    def unavailable(url):
+        raise sisdk_manager.ArtifactoryError("not found")
+    monkeypatch.setattr(sisdk_manager, "open_artifact", unavailable)
+
+    metadata = app_manager.collect_diff_sdk_metadata(selection, tmp_path / "evidence")
+    assert metadata["conan_lock"]["status"] == "unavailable"
+    assert "not found" in metadata["conan_lock"]["reason"]
+    assert not (tmp_path / "evidence/conan.lock").exists()
+    assert Path(metadata["simplicity_sdk_slcs"]["path"]).read_text() == "sdk_version: 2026.6.2\n"
+    assert "sdk.zip!sdk/simplicity_sdk.slcs" in metadata["simplicity_sdk_slcs"]["source"]
 
 
 def test_run_accepts_noop_slc_upgrade_result(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -90,6 +109,8 @@ def test_effective_build_config_cli_overrides_client_config() -> None:
         "build",
         "--sdk-package-path", r"C:\sdk\cli",
         "--sisdk-version", "2026.1.0",
+        "--device", "dut_dcdc",
+        "--target-device", "EFR32MG22C224F512IM40",
         "--build-root", "cli-build",
         "--slc", "cli-slc",
     ])
@@ -106,7 +127,7 @@ def test_effective_build_config_cli_overrides_client_config() -> None:
                 "svd_path": r"C:\svd\device.svd",
                 "svd_cache_dir": r"C:\svd-cache",
             },
-            "build": {"root": "config-build", "bootloader_slcp": "apps/boot.slcp"},
+            "build": {"root": "config-build"},
             "tools": {"slc": "config-slc"},
         },
         overrides,
@@ -122,9 +143,30 @@ def test_effective_build_config_cli_overrides_client_config() -> None:
         "svd_path": r"C:\svd\device.svd",
         "svd_cache_dir": r"C:\svd-cache",
         "build_root": "cli-build",
-        "bootloader_slcp": "apps/boot.slcp",
     }
     assert result["tools"]["slc"] == "cli-slc"
+
+
+def test_effective_build_config_accepts_artifactory_release_and_build_overrides() -> None:
+    parsed = app_manager.parse_args(
+        [
+            "build",
+            "--artifactory",
+            "--sisdk-version",
+            "2026.12",
+            "-bn",
+            "1357",
+        ]
+    )
+
+    result = app_manager.effective_build_config(
+        {"target": {"board": "brd4182a", "device": "EFR32MG22C224F512IM40-C"},
+         "artifactory": {"version": "2025.12", "build": "1234"}},
+        parsed,
+    )
+
+    assert result["firmware"]["sisdk"] == "2026.12"
+    assert result["artifactory"] == {"version": "2026.12", "build": "1357"}
 
 
 def test_resolve_build_root_uses_cli_before_client_config(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -138,15 +180,132 @@ def test_resolve_build_root_uses_cli_before_client_config(monkeypatch: pytest.Mo
     assert app_manager.resolve_build_root(None) == Path("configured-build")
 
 
-def test_resolve_bootloader_slcp_accepts_raw_client_config(tmp_path: Path) -> None:
-    bootloader = tmp_path / "custom-bootloader.slcp"
-    bootloader.write_text("project", encoding="utf-8")
+def test_resolve_bootloader_slcp_uses_repository_bootloader() -> None:
+    assert app_manager.resolve_bootloader_slcp() == app_manager.DEFAULT_BOOTLOADER_SLCP
 
-    result = app_manager.resolve_bootloader_slcp(
-        {"build": {"bootloader_slcp": str(bootloader)}}
+
+def test_load_app_configuration_selects_release_and_board() -> None:
+    app_config, board_config, config_path = app_manager.load_app_configuration(
+        "2026.12.0",
+        "BRD4182A_B06",
     )
 
-    assert result == bootloader
+    assert config_path.name == "sisdk2026.12.json"
+    assert app_config["application"] == "bt_ncp"
+    assert board_config["prs_configuration"] == "brd4182a"
+    assert (
+        board_config["profiles"]["dut_dcdc"]["configuration"]
+        ["SL_IOSTREAM_EUSART_VCOM_RESTRICT_ENERGY_MODE_TO_ALLOW_RECEPTION"]
+        == 0
+    )
+    assert (
+        "UARTDRV_RESTRICT_ENERGY_MODE_TO_ALLOW_RECEPTION"
+        not in board_config["profiles"]["dut_dcdc"]["configuration"]
+    )
+
+
+def test_load_app_configuration_fails_when_release_file_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(app_manager, "APP_CONFIG_DIR", tmp_path)
+
+    with pytest.raises(RuntimeError, match="No app configuration exists for SiSDK 2026.12"):
+        app_manager.load_app_configuration("2026.12.0", "brd4182a")
+
+
+def test_select_app_build_targets_maps_legacy_role_targets_to_profiles() -> None:
+    profiles = {
+        "dut_no_dcdc": {},
+        "dut_dcdc": {},
+        "tester": {},
+    }
+
+    assert app_manager.select_app_build_targets(
+        ["apps/ncp_ble_dut_dcdc.slcp"],
+        application="bt_ncp",
+        profiles=profiles,
+    ) == (["dut_dcdc"], False)
+    assert app_manager.select_app_build_targets(
+        [],
+        application="bt_ncp",
+        profiles=profiles,
+        requested_device="tester",
+    ) == (["tester"], True)
+
+
+@pytest.mark.parametrize(
+    ("sdk_version", "expected_config"),
+    [
+        ("2025.12.3", "sisdk2025.12.json"),
+        ("2026.12.0", "sisdk2026.12.json"),
+    ],
+)
+def test_run_firmware_action_uses_selected_release_config_and_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sdk_version: str,
+    expected_config: str,
+) -> None:
+    sdk_path = tmp_path / "sisdk"
+    sdk_slcp = sdk_path / "bluetooth_le_app" / "example" / "bt_ncp" / "bt_ncp.slcp"
+    sdk_slcp.parent.mkdir(parents=True)
+    sdk_slcp.write_text("project", encoding="utf-8")
+    selection = app_manager.SDKSelection(
+        path=sdk_path,
+        version=sdk_version,
+        source="test",
+    )
+    captured_profiles = []
+    captured_bootloader = []
+
+    monkeypatch.setattr(app_manager, "trust_sisdk", lambda path: None)
+    monkeypatch.setattr(
+        app_manager,
+        "process_slcp",
+        lambda slcp, **kwargs: captured_bootloader.append(slcp)
+        or {
+            "slcp": str(slcp),
+            "out_dir": "",
+            "image": "",
+            "metadata": "",
+            "sdk_path": str(sdk_path),
+            "elapsed_s": 0,
+            "action": "generate",
+        },
+    )
+    monkeypatch.setattr(
+        app_manager,
+        "process_sdk_app_profile",
+        lambda slcp, **kwargs: captured_profiles.append((slcp, kwargs))
+        or {
+            "slcp": str(slcp),
+            "out_dir": "",
+            "image": "",
+            "metadata": "",
+            "sdk_path": str(sdk_path),
+            "elapsed_s": 0,
+            "action": "generate",
+        },
+    )
+
+    parsed = app_manager.parse_args(["generate", "--device", "dut_dcdc"])
+    config = {
+        "firmware": {
+            "board": "BRD4182A_B06",
+            "brev": "B06",
+            "device": "EFR32MG22C224F512IM40-C",
+            "sisdk": sdk_version,
+        }
+    }
+
+    assert app_manager.run_firmware_action(parsed, config, tmp_path / "build", sdk_selection=selection) == 0
+    assert captured_bootloader == [app_manager.DEFAULT_BOOTLOADER_SLCP]
+    assert len(captured_profiles) == 1
+    slcp, kwargs = captured_profiles[0]
+    assert slcp == sdk_slcp
+    assert kwargs["profile_name"] == "dut_dcdc"
+    assert kwargs["prs_configuration"] == "brd4182a"
+    assert kwargs["app_config_path"].name == expected_config
 
 
 def test_resolve_sdk_selection_prefers_cli_then_config(
@@ -161,6 +320,7 @@ def test_resolve_sdk_selection_prefers_cli_then_config(
             "id=com.silabs.sdk.stack.sisdk\nversion=2026.1.0\n",
             encoding="utf-8",
         )
+        (sdk / ".build-number").write_text("1357\n", encoding="utf-8")
         return sdk
 
     cli_sdk = make_sdk("cli")
@@ -175,6 +335,7 @@ def test_resolve_sdk_selection_prefers_cli_then_config(
     )
     assert (cli.path, cli.source) == (cli_sdk.resolve(), "cli_package_path")
     assert (configured.path, configured.source) == (config_sdk.resolve(), "client_config_package_path")
+    assert cli.build_number == configured.build_number == "1357"
     assert cli.commit == cli.sdk_hash == "sdk-commit"
     assert cli.xapi_hash == app_manager._sha256(cli_sdk / app_manager.SL_BT_XAPI_PATH)
 
@@ -195,24 +356,118 @@ def test_resolve_sdk_selection_rejects_a_properties_version_mismatch(tmp_path: P
     xapi.parent.mkdir(parents=True)
     xapi.write_bytes(b"xapi")
     (sdk / ".properties").write_text("version=2025.12.3\n", encoding="utf-8")
+    (sdk / ".build-number").write_text("1357\n", encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="target.sisdk=2026.1.0"):
         app_manager.resolve_sdk_selection(version="2026.1.0", cli_package_path=str(sdk))
 
 
+@pytest.mark.parametrize("build_number", [None, "build-1357", ""])
+def test_inspect_sdk_selection_rejects_missing_or_invalid_build_number(
+    tmp_path: Path, build_number: str | None
+) -> None:
+    sdk = tmp_path / "sdk"
+    xapi = sdk / app_manager.SL_BT_XAPI_PATH
+    xapi.parent.mkdir(parents=True)
+    xapi.write_bytes(b"xapi")
+    (sdk / ".properties").write_text("version=2026.12.0\n", encoding="utf-8")
+    if build_number is not None:
+        (sdk / ".build-number").write_text(build_number, encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match=r"\.build-number"):
+        app_manager.inspect_sdk_selection(sdk, source="test")
+
+
+def test_resolve_artifactory_sdk_selection_rejects_cached_build_number_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "2026.12" / "1357" / "gecko-sdk.zip"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"archive")
+    (archive.parent / "package").mkdir()
+    monkeypatch.setattr(app_manager, "download_sdk", lambda version, output, build: archive)
+    monkeypatch.setattr(
+        app_manager,
+        "inspect_sdk_selection",
+        lambda path, *, source, include_git_commit=True: app_manager.SDKSelection(
+            path=path,
+            version="2026.12.0",
+            source=source,
+            build_number="1200",
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="Cached SiSDK package build number"):
+        app_manager.resolve_artifactory_sdk_selection("2026.12", "1357")
+
+
+def test_resolve_artifactory_sdk_selection_records_fallback_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(app_manager, "DEFAULT_OUTPUT_ROOT", tmp_path / "sdk-cache")
+
+    archive = tmp_path / "2026.12" / "2000" / "gecko-sdk.zip"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"archive")
+    package_path = archive.parent / "package"
+    package_path.mkdir()
+    calls = []
+
+    def fake_download(version, output_root, requested_build, *, fallback_to_latest):
+        calls.append((version, requested_build, fallback_to_latest))
+        return archive
+
+    monkeypatch.setattr(app_manager, "download_sdk", fake_download)
+    monkeypatch.setattr(
+        app_manager,
+        "inspect_sdk_selection",
+        lambda path, *, source, include_git_commit=True: app_manager.SDKSelection(
+            path=path,
+            version="2026.12.0",
+            source=source,
+            build_number="2000",
+        ),
+    )
+
+    selection = app_manager.resolve_artifactory_sdk_selection(
+        "2026.12", "1357", fallback_to_latest=True
+    )
+
+    assert calls == [("2026.12", "1357", True)]
+    assert selection.build_number == "2000"
+    assert selection.artifactory_build == "2000"
+    assert selection.archive_path == archive.resolve()
+
+
+def test_resolve_artifactory_sdk_selection_does_not_default_missing_diff_build() -> None:
+    with pytest.raises(RuntimeError, match="requires a build number"):
+        app_manager.resolve_artifactory_sdk_selection(
+            "2026.12", fallback_to_latest=True
+        )
+
+
+def test_find_build_falls_back_only_when_requested(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sisdk_manager, "list_builds", lambda version: ["1000", "2000"])
+
+    assert sisdk_manager.find_build("2026.12", "1357", fallback_to_latest=True) == "2000"
+    with pytest.raises(sisdk_manager.ArtifactoryError, match="Build 1357 was not found"):
+        sisdk_manager.find_build("2026.12", "1357")
+
+
 def test_resolve_diff_sdk_selections_records_each_variant_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def make_sdk(name: str, version: str) -> Path:
+    def make_sdk(name: str, version: str, build_number: str) -> Path:
         sdk = tmp_path / name
         xapi = sdk / app_manager.SL_BT_XAPI_PATH
         xapi.parent.mkdir(parents=True)
         xapi.write_bytes(name.encode())
         (sdk / ".properties").write_text(f"version={version}\n", encoding="utf-8")
+        (sdk / ".build-number").write_text(f"{build_number}\n", encoding="utf-8")
         return sdk
 
-    version1 = make_sdk("version1", "2025.12.3")
-    version2 = make_sdk("version2", "2026.1.0")
+    version1 = make_sdk("version1", "2025.12.3", "1200")
+    version2 = make_sdk("version2", "2026.12.0", "1357")
     monkeypatch.setattr(
         app_manager,
         "_sdk_git_commit",
@@ -228,19 +483,94 @@ def test_resolve_diff_sdk_selections_records_each_variant_provenance(
         }
     )
 
-    assert selections["version2"].version == "2026.1.0"
+    assert selections["version2"].version == "2026.12.0"
+    assert selections["version2"].build_number == "1357"
     assert selections["version2"].source == "client_config_diff_version2_path"
     assert app_manager.sdk_selection_provenance(selections["version2"]) == {
         "source": "client_config_diff_version2_path",
-        "version": "2026.1.0",
+        "version": "2026.12.0",
+        "build_number": "1357",
         "package_path": str(version2.resolve()),
         "commit": "commit-version2",
         "hash": "commit-version2",
         "xapi_path": str(version2 / app_manager.SL_BT_XAPI_PATH),
         "xapi_sha256": app_manager._sha256(version2 / app_manager.SL_BT_XAPI_PATH),
+        "artifactory_version": "",
+        "artifactory_build": "",
+        "archive_path": "",
+        "archive_sha256": "",
     }
     assert selections["version1"].version == "2025.12.3"
+    assert selections["version1"].build_number == "1200"
     assert selections["version1"].xapi_path == version1 / app_manager.SL_BT_XAPI_PATH
+
+
+def test_resolve_artifactory_diff_selections_merge_cli_over_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str, bool]] = []
+
+    def fake_resolve(version: str, build: str, *, fallback_to_latest: bool):
+        calls.append((version, build, fallback_to_latest))
+        return app_manager.SDKSelection(
+            path=Path(version),
+            version=f"{version}.0",
+            source="artifactory",
+            build_number=build,
+            artifactory_version=version,
+            artifactory_build=build,
+        )
+
+    monkeypatch.setattr(app_manager, "resolve_artifactory_sdk_selection", fake_resolve)
+    parsed = app_manager.parse_args(
+        [
+            "build", "--diff", "--artifactory",
+            "--sisdkv1", "2026.1", "--v1build", "1234",
+            "--sisdk2", "2026.12",
+        ]
+    )
+
+    selections = app_manager.resolve_diff_sdk_selections(
+        {
+            "diff": {
+                "sisdkv1": "2025.12",
+                "v1build": "1000",
+                "sisdkv2": "2025.6",
+                "v2build": "5678",
+            }
+        },
+        parsed,
+    )
+
+    assert calls == [
+        ("2026.1", "1234", True),
+        ("2026.12", "5678", True),
+    ]
+    assert selections["version1"].artifactory_build == "1234"
+    assert selections["version2"].artifactory_version == "2026.12"
+
+
+@pytest.mark.parametrize(
+    ("diff", "message"),
+    [
+        ({"sisdkv1": "2025.12", "v1build": "1200", "v2build": "1357"}, "sisdkv2"),
+        ({"sisdkv1": "2025.12", "sisdkv2": "2026.12", "v1build": "1200"}, "v2build"),
+    ],
+)
+def test_resolve_artifactory_diff_selections_requires_each_release_and_build(
+    diff: dict[str, str], message: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        app_manager,
+        "resolve_artifactory_sdk_selection",
+        lambda version, build, *, fallback_to_latest: app_manager.SDKSelection(
+            path=Path(version), version=f"{version}.0", source="artifactory", build_number=build
+        ),
+    )
+    parsed = app_manager.parse_args(["build", "--diff", "--artifactory"])
+
+    with pytest.raises(RuntimeError, match=message):
+        app_manager.resolve_diff_sdk_selections({"diff": diff}, parsed)
 
 
 @pytest.mark.parametrize(
@@ -266,6 +596,7 @@ def test_resolve_diff_sdk_selections_rejects_missing_xapi(tmp_path: Path) -> Non
     for sdk in (version1, version2):
         sdk.mkdir()
         (sdk / ".properties").write_text("version=2026.1.0\n", encoding="utf-8")
+        (sdk / ".build-number").write_text("1357\n", encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="cannot find `sl_bt.xapi`"):
         app_manager.resolve_diff_sdk_selections(
@@ -289,17 +620,24 @@ def test_build_diff_variants_uses_isolated_roots_and_sdk_configuration(
             path=version1_sdk,
             version="2025.12.3",
             source="client_config_diff_version1_path",
+            build_number="1200",
         ),
         "version2": app_manager.SDKSelection(
             path=version2_sdk,
-            version="2026.1.0",
+            version="2026.12.0",
             source="client_config_diff_version2_path",
+            build_number="1357",
         ),
     }
     captured: list[tuple[argparse.Namespace, dict, Path, app_manager.SDKSelection, frozenset[str]]] = []
     manifest_calls: list[dict] = []
 
-    monkeypatch.setattr(app_manager, "resolve_diff_sdk_selections", lambda config: selections)
+    monkeypatch.setattr(
+        app_manager,
+        "resolve_diff_sdk_selections",
+        lambda config, parsed=None: selections,
+    )
+    monkeypatch.setattr(app_manager, "collect_diff_sdk_metadata", lambda selection, destination: {})
     monkeypatch.setattr(
         app_manager,
         "run_firmware_action",
@@ -328,8 +666,9 @@ def test_build_diff_variants_uses_isolated_roots_and_sdk_configuration(
     ]
     assert [config["firmware"]["sisdk"] for _, config, _, _, _ in captured] == [
         "2025.12.3",
-        "2026.1.0",
+        "2026.12.0",
     ]
+    assert [selection.build_number for _, _, _, selection, _ in captured] == ["1200", "1357"]
     assert [config["firmware"]["sisdk_package_path"] for _, config, _, _, _ in captured] == [
         str(version1_sdk),
         str(version2_sdk),
@@ -344,6 +683,7 @@ def test_build_diff_variants_uses_isolated_roots_and_sdk_configuration(
         "parsed": parsed,
         "client_config": client_config,
         "selections": selections,
+        "metadata": {"version1": {}, "version2": {}},
     }]
 
 
@@ -377,6 +717,32 @@ def test_generate_slcp_passes_explicit_sdk_path(monkeypatch: pytest.MonkeyPatch)
         "brd4182a_b06",
         "--generator-timeout=60000",
     ]]
+
+
+def test_generate_slcp_passes_profile_options_and_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[list[str]] = []
+    out_dir = Path("build/dut_dcdc")
+
+    def fake_run(cmd, **kwargs):
+        captured.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(app_manager, "run", fake_run)
+
+    app_manager.generate_slcp(
+        Path("sdk/bluetooth_le_app/example/bt_ncp/bt_ncp.slcp"),
+        out_dir=out_dir,
+        board="brd4182a",
+        sdk_path=Path(r"C:\sdk\2026.12.0"),
+        project_name="ncp_ble_dut_dcdc",
+        slc_options=["--with", "wake_lock,sl_radioprs:RX:TX"],
+        configuration={"SL_STACK_SIZE": "2752", "SL_DEVICE_INIT_DCDC_ENABLE": 1},
+    )
+
+    assert "-name=ncp_ble_dut_dcdc" in captured[0]
+    assert "--with" in captured[0]
+    assert "wake_lock,sl_radioprs:RX:TX" in captured[0]
+    assert "--configuration=SL_STACK_SIZE:2752,SL_DEVICE_INIT_DCDC_ENABLE:1" in captured[0]
 
 
 def test_copy_bgapi_xapi_stages_file_from_exact_sdk(tmp_path: Path) -> None:
@@ -604,10 +970,8 @@ def test_process_slcp_upgrade_keeps_explicit_upgrade_action(
     assert result["image"] == ""
 
 
-def test_write_build_metadata_records_firmware_and_artifacts() -> None:
-    out_dir = Path("build/test_write_build_metadata/demo")
-    if out_dir.parent.exists():
-        shutil.rmtree(out_dir.parent)
+def test_write_build_metadata_records_firmware_and_artifacts(tmp_path: Path) -> None:
+    out_dir = tmp_path / "test_write_build_metadata" / "demo"
     artifact_dir = out_dir / "cmake_gcc" / "build" / "base"
     artifact_dir.mkdir(parents=True)
     image = artifact_dir / "demo.s37"
@@ -617,10 +981,25 @@ def test_write_build_metadata_records_firmware_and_artifacts() -> None:
     hex_image.write_bytes(b"hex")
     map_file.write_bytes(b"map")
     sdk_path = Path(r"C:\sdk\2026.0.0")
+    archive_path = tmp_path / "gecko-sdk.zip"
+    archive_path.write_bytes(b"sdk archive")
+    app_configuration = {
+        "application": "bluetooth_le_app/example/bt_ncp",
+        "device_profile": "dut_dcdc",
+        "board": "BRD4182C_A06",
+        "config_file": "apps/configs/sisdk2026.0.json",
+        "slc_options": ["--with", "bt_ncp:app"],
+        "configuration": {"RADIOPRS_CONFIG": "SL_RAIL_UTIL_RADIO_CONFIG_1"},
+    }
     sdk_selection = app_manager.SDKSelection(
         path=sdk_path,
         version="2026.0.0",
-        source="client_config_package_path",
+        source="artifactory",
+        build_number="1357",
+        artifactory_version="2026.0",
+        artifactory_build="1357",
+        archive_path=archive_path,
+        archive_sha256=app_manager._sha256(archive_path),
         commit="sdk-commit",
         sdk_hash="sdk-hash",
         xapi_hash="xapi-hash",
@@ -639,6 +1018,7 @@ def test_write_build_metadata_records_firmware_and_artifacts() -> None:
         sdk_path=sdk_path,
         runtime_xapi_path=None,
         sdk_selection=sdk_selection,
+        app_configuration=app_configuration,
     )
 
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -652,20 +1032,24 @@ def test_write_build_metadata_records_firmware_and_artifacts() -> None:
         "sdk_path": str(sdk_path.resolve()),
     }
     assert metadata["sdk"] == {
-        "source": "client_config_package_path",
+        "source": "artifactory",
         "version": "2026.0.0",
+        "build_number": "1357",
+        "artifactory_version": "2026.0",
+        "artifactory_build": "1357",
+        "archive_path": str(archive_path),
+        "archive_sha256": app_manager._sha256(archive_path),
         "package_path": str(sdk_path.resolve()),
         "commit": "sdk-commit",
         "hash": "sdk-hash",
         "xapi_sha256": "xapi-hash",
     }
+    assert metadata["app_configuration"] == app_configuration
     assert {artifact["name"] for artifact in metadata["artifacts"]} == {"demo.s37", "demo.hex", "demo.map"}
 
 
-def test_write_fw_data_records_firmware_identity_and_role_hashes() -> None:
-    build_root = Path("build/test_write_fw_data")
-    if build_root.exists():
-        shutil.rmtree(build_root)
+def test_write_fw_data_records_firmware_identity_and_role_hashes(tmp_path: Path) -> None:
+    build_root = tmp_path / "test_write_fw_data"
     bootloader_out_dir = build_root / "bootloader-uart-bgapi"
     bootloader_dir = bootloader_out_dir / "cmake_gcc" / "build" / "base"
     bootloader_dir.mkdir(parents=True)
@@ -694,7 +1078,12 @@ def test_write_fw_data_records_firmware_identity_and_role_hashes() -> None:
     sdk_selection = app_manager.SDKSelection(
         path=sdk_path,
         version="2026.0.0",
-        source="slt",
+        source="artifactory",
+        build_number="1357",
+        artifactory_version="2026.0",
+        artifactory_build="1357",
+        archive_path=build_root / "sisdk" / "2026.0" / "1357" / "gecko-sdk.zip",
+        archive_sha256="sdk-archive-hash",
         commit="sdk-commit",
         sdk_hash="sdk-hash",
         xapi_path=sdk_path / app_manager.SL_BT_XAPI_PATH,
@@ -778,8 +1167,13 @@ def test_write_fw_data_records_firmware_identity_and_role_hashes() -> None:
         ],
     }
     assert fw_data["sdk"] == {
-        "source": "slt",
+        "source": "artifactory",
         "version": "2026.0.0",
+        "build_number": "1357",
+        "artifactory_version": "2026.0",
+        "artifactory_build": "1357",
+        "archive_path": str(build_root / "sisdk" / "2026.0" / "1357" / "gecko-sdk.zip"),
+        "archive_sha256": "sdk-archive-hash",
         "package_path": str(sdk_path.resolve()),
         "commit": "sdk-commit",
         "hash": "sdk-hash",
@@ -796,6 +1190,31 @@ def test_validate_required_firmware_roles_rejects_missing_no_dcdc_role(tmp_path:
             [{"slcp": "apps/ncp_ble_dut_dcdc.slcp", "image": str(image)}],
             app_manager.REQUIRED_DIFF_FIRMWARE_ROLES,
         )
+
+
+def test_firmware_artifacts_map_sdk_profiles_to_firmware_roles(tmp_path: Path) -> None:
+    image = tmp_path / "ncp_ble_dut_dcdc.s37"
+    image.write_bytes(b"dut dcdc")
+
+    artifacts = app_manager.firmware_artifacts_from_summaries(
+        [
+            {
+                "slcp": "sdk/bluetooth_le_app/example/bt_ncp/bt_ncp.slcp",
+                "project_name": "ncp_ble_dut_dcdc",
+                "firmware_role": "dut_dcdc",
+                "image": str(image),
+            }
+        ]
+    )
+
+    assert artifacts == [
+        {
+            "role": "dut_dcdc",
+            "project_name": "ncp_ble_dut_dcdc",
+            "image": str(image),
+            "sha256": app_manager._sha256(image),
+        }
+    ]
 
 
 def test_validate_required_firmware_roles_rejects_bin_images(tmp_path: Path) -> None:
@@ -827,7 +1246,10 @@ def test_write_diff_fw_data_embeds_hashed_variant_manifests(tmp_path: Path) -> N
     target = {"board": "brd4182a", "board_rev": "a06", "device": "EFR32MG22C224F512IM40"}
     roles = sorted(app_manager.REQUIRED_DIFF_FIRMWARE_ROLES)
     selections: dict[str, app_manager.SDKSelection] = {}
-    for variant, version in (("version1", "2025.12.3"), ("version2", "2026.1.0")):
+    for variant, version, build_number, artifactory_version in (
+        ("version1", "2025.12.3", "1200", "2025.12"),
+        ("version2", "2026.12.0", "1357", "2026.12"),
+    ):
         variant_root = build_root / "diff" / variant
         variant_root.mkdir(parents=True)
         sdk_path = tmp_path / f"{variant}-sdk"
@@ -835,7 +1257,10 @@ def test_write_diff_fw_data_embeds_hashed_variant_manifests(tmp_path: Path) -> N
         selections[variant] = app_manager.SDKSelection(
             path=sdk_path,
             version=version,
-            source=f"client_config_diff_{variant}_path",
+            source="artifactory",
+            build_number=build_number,
+            artifactory_version=artifactory_version,
+            artifactory_build=build_number,
             commit=f"{variant}-commit",
             sdk_hash=f"{variant}-commit",
             xapi_path=xapi_path,
@@ -851,7 +1276,12 @@ def test_write_diff_fw_data_embeds_hashed_variant_manifests(tmp_path: Path) -> N
                         "artifacts": [{"role": role} for role in roles],
                     },
                     "build": {"root": str(variant_root)},
-                    "sdk": {"version": version},
+                    "sdk": {
+                        "version": version,
+                        "build_number": build_number,
+                        "artifactory_version": artifactory_version,
+                        "artifactory_build": build_number,
+                    },
                 }
             ),
             encoding="utf-8",
@@ -873,6 +1303,10 @@ def test_write_diff_fw_data_embeds_hashed_variant_manifests(tmp_path: Path) -> N
         build_root / "diff" / "version2" / app_manager.FW_DATA_FILENAME
     )
     assert manifest["variants"]["version1"]["sdk"]["version"] == "2025.12.3"
+    assert manifest["variants"]["version1"]["sdk"]["build_number"] == "1200"
+    assert manifest["variants"]["version1"]["sdk"]["artifactory_build"] == "1200"
+    assert manifest["variants"]["version2"]["manifest"]["sdk"]["build_number"] == "1357"
+    assert manifest["variants"]["version2"]["sdk"]["build_number"] == "1357"
 
 
 def test_write_fw_data_records_resolved_vcom_metadata() -> None:

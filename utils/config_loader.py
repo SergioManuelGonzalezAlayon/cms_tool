@@ -58,16 +58,17 @@ def load_test_config(path: str | Path) -> dict:
     config = _load_json(path)
     if not isinstance(config, dict):
         raise ValueError(f"test config must be a JSON object: {path}")
-    for section in ("test", "advertiser", "scanner", "connection", "pawr", "firmware", "hw"):
+    for section in ("test", "advertiser", "scanner", "connection", "sync", "pawr", "firmware", "hw"):
         if section in config and not isinstance(config[section], dict):
             raise ValueError(f"test config section must be an object: {section}")
+    validate_ble_test_config(config)
     return config
 
 
 def validate_test_config_data(config: dict) -> None:
     if not isinstance(config, dict):
         raise ValueError("test config must be a JSON object")
-    for section in ("test", "advertiser", "scanner", "connection", "pawr", "firmware", "hw"):
+    for section in ("test", "advertiser", "scanner", "connection", "sync", "pawr", "firmware", "hw"):
         if section in config and not isinstance(config[section], dict):
             raise ValueError(f"test config section must be an object: {section}")
     validate_ble_test_config(config)
@@ -153,7 +154,7 @@ def is_generated_pawr_config_valid(config: dict) -> bool:
     try:
         return is_pawr_config_valid(
             int(pawr["response_slots"]), int(pawr["num_subevents"]),
-            int(pawr["subevent_interval"]), int(pawr["interval"]),
+            int(pawr["subevent_interval"]), pawr["interval"],
             int(pawr["response_slot_delay"]), int(pawr["response_slot_spacing"]),
             max(int(advertiser.get("payload", 0)), int(pawr.get("rx_payload_length", 0))),
             advertiser.get("secondary_phy", advertiser.get("phy", "1m")),
@@ -162,15 +163,54 @@ def is_generated_pawr_config_valid(config: dict) -> bool:
         return False
 
 
+def _board_key_path(value, prefix: str = "") -> str | None:
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            if str(key).casefold() == "board":
+                return path
+            nested_path = _board_key_path(nested, path)
+            if nested_path:
+                return nested_path
+    elif isinstance(value, list):
+        for index, nested in enumerate(value):
+            nested_path = _board_key_path(nested, f"{prefix}[{index}]")
+            if nested_path:
+                return nested_path
+    return None
+
+
+def _json_number_from_decimal(value: Decimal) -> int | float:
+    if value == value.to_integral_value():
+        return int(value)
+    return float(value)
+
+
 def validate_ble_test_config(config: dict) -> None:
     from utils.bgapi_utils import (
         AdvertiserConfig, ConnectionParameters, PAWRConfig, ScannerConfig,
+        advertising_duration_ms_from_units, advertising_ms_from_units,
         normalize_advertiser_config, normalize_connection_parameters,
-        normalize_scanner_config,
+        normalize_scanner_config, pawr_interval_ms_from_units,
+        pawr_interval_units_from_ms, sync_connection_config_actuals,
     )
 
     if not isinstance(config, dict):
         raise ValueError("test config must be a JSON object")
+    board_path = _board_key_path(config)
+    if board_path:
+        raise ValueError(f"test config must not define a board: {board_path}")
+    if "firmware" in config:
+        raise ValueError(
+            "test config must not define firmware; use runtime config or CMS-supplied firmware"
+        )
+    test_config = config.get("test", {})
+    if not isinstance(test_config, dict):
+        raise ValueError("test config section must be an object: test")
+    dcdc_mode = test_config.get("dcdc_mode")
+    if dcdc_mode is not None and dcdc_mode not in {"dcdc", "no_dcdc"}:
+        raise ValueError("test.dcdc_mode must be dcdc or no_dcdc")
+
     for name, config_type, normalize in (
         ("advertiser", AdvertiserConfig, normalize_advertiser_config),
         ("scanner", ScannerConfig, normalize_scanner_config),
@@ -178,18 +218,60 @@ def validate_ble_test_config(config: dict) -> None:
     ):
         if name in config:
             try:
-                normalize(config_type(**config[name]))
+                section = config[name]
+                normalized = normalize(config_type(**section))
+                if name == "advertiser":
+                    if section.get("interval") is not None:
+                        section["interval"] = _json_number_from_decimal(
+                            advertising_ms_from_units(normalized.max_interval)
+                        )
+                    else:
+                        if "min_interval" in section:
+                            section["min_interval"] = _json_number_from_decimal(
+                                advertising_ms_from_units(normalized.min_interval)
+                            )
+                        if "max_interval" in section:
+                            section["max_interval"] = _json_number_from_decimal(
+                                advertising_ms_from_units(normalized.max_interval)
+                            )
+                    if section.get("duration", 0) > 0:
+                        section["duration"] = _json_number_from_decimal(
+                            advertising_duration_ms_from_units(normalized.duration)
+                        )
+                elif name == "scanner":
+                    for field in ("interval", "window"):
+                        if field in section:
+                            section[field] = _json_number_from_decimal(
+                                advertising_ms_from_units(getattr(normalized, field))
+                            )
+                else:
+                    sync_connection_config_actuals(config, normalized)
             except (ArithmeticError, TypeError, ValueError) as exc:
                 raise ValueError(f"invalid {name} BLE parameters: {exc}") from exc
     if "pawr" in config:
         try:
             pawr = PAWRConfig(**config["pawr"])
-            if any(type(value) is not int for value in vars(pawr).values()):
-                raise ValueError("PAwR parameters must be integers")
-        except (TypeError, ValueError) as exc:
+            if any(
+                (field == "interval" and (isinstance(value, bool) or not isinstance(value, (int, float))))
+                or (field != "interval" and type(value) is not int)
+                for field, value in vars(pawr).items()
+            ):
+                raise ValueError("PAwR interval must be numeric and other parameters must be integers")
+            interval_units = pawr_interval_units_from_ms(pawr.interval)
+            config["pawr"]["interval"] = _json_number_from_decimal(
+                pawr_interval_ms_from_units(interval_units)
+            )
+        except (ArithmeticError, TypeError, ValueError) as exc:
             raise ValueError(f"invalid PAwR parameters: {exc}") from exc
         if not is_generated_pawr_config_valid(config):
             raise ValueError("PAwR timing and payload parameters are incompatible")
+    sync = config.get("sync", {})
+    reporting_mode = sync.get("reporting_mode")
+    if reporting_mode is not None and (
+        not isinstance(reporting_mode, str)
+        or reporting_mode.strip().upper() not in {"NONE", "REPORT_ALL"}
+    ):
+        raise ValueError("sync.reporting_mode must be NONE or REPORT_ALL")
 
 
 def effective_dev_config(*, runtime_path=None, metadata_path=None) -> dict:
@@ -243,6 +325,13 @@ def effective_dev_config(*, runtime_path=None, metadata_path=None) -> dict:
             "profile": bench.get("profile"),
         },
         "firmware": {
+            "dut_image": fw_metadata.get("dut_image"),
+            "dut_image_sha256": fw_metadata.get("dut_image_sha256"),
+            "tester_image": fw_metadata.get("tester_image"),
+            "tester_image_sha256": fw_metadata.get("tester_image_sha256"),
+            "firmware_role": fw_metadata.get("firmware_role"),
+            "dut_variants": fw_metadata.get("dut_variants") or {},
+            "variant": fw_metadata.get("variant") or metadata.get("variant"),
             "build_root": fw_metadata.get("build_root"),
             "provision_state_root": fw_metadata.get("provision_state_root"),
             "bootloader_image": fw_metadata.get("bootloader_image"),
@@ -264,8 +353,15 @@ def effective_dev_config(*, runtime_path=None, metadata_path=None) -> dict:
             "sisdk_name": fw_metadata.get("sisdk_name") or sdk.get("name"),
             "sisdk_source": fw_metadata.get("sisdk_source") or sdk.get("source"),
             "sisdk_version": fw_metadata.get("sisdk_version") or sdk.get("version"),
+            "sisdk_artifactory_version": (
+                fw_metadata.get("sisdk_artifactory_version") or sdk.get("artifactory_version")
+            ),
+            "sisdk_artifactory_build": (
+                fw_metadata.get("sisdk_artifactory_build") or sdk.get("artifactory_build")
+            ),
             "sisdk_commit": fw_metadata.get("sisdk_commit") or sdk.get("commit"),
             "sisdk_hash": fw_metadata.get("sisdk_hash") or sdk.get("hash"),
+            "sisdk_metadata": fw_metadata.get("sisdk_metadata", {}),
             "xapi_file_hash": fw_metadata.get("xapi_file_hash") or sdk.get("xapi_sha256"),
         },
         "vcom": metadata.get("vcom", runtime.get("vcom", {})),

@@ -25,13 +25,10 @@ def test_failed_startup_reuses_firmware_already_sent_for_same_measurement(
     caplog,
 ) -> None:
     state_root = tmp_path / "provision-state"
-    build_root = tmp_path / "build"
-    dut_slcp = tmp_path / "ncp_ble_dut.slcp"
-    tester_slcp = tmp_path / "ncp_ble_tester.slcp"
-    dut_image = build_root / dut_slcp.stem / "cmake_gcc" / "dut.s37"
-    tester_image = build_root / tester_slcp.stem / "cmake_gcc" / "tester.s37"
-    dut_image.parent.mkdir(parents=True)
-    tester_image.parent.mkdir(parents=True)
+    image_root = tmp_path / "cms-images"
+    dut_image = image_root / "dut.s37"
+    tester_image = image_root / "tester.s37"
+    image_root.mkdir()
     dut_image.write_bytes(b"dut image")
     tester_image.write_bytes(b"tester image")
 
@@ -39,15 +36,17 @@ def test_failed_startup_reuses_firmware_already_sent_for_same_measurement(
         "dut": {"probe_sn": "dut-probe", "serial_port": "dut-port"},
         "tester": {"probe_sn": "tester-probe", "serial_port": "tester-port"},
         "firmware": {
-            "build_root": str(build_root),
             "provision_state_root": str(state_root),
         },
     }
     test_config = {
         "firmware": {
             "board": "brd4182a",
-            "dut_slcp": str(dut_slcp),
-            "tester_slcp": str(tester_slcp),
+            "dut_image": str(dut_image),
+            "dut_image_sha256": conftest._file_sha256(dut_image),
+            "tester_image": str(tester_image),
+            "tester_image_sha256": conftest._file_sha256(tester_image),
+            "provision_state_root": str(state_root),
             "dut_probe_sn": "dut-probe",
             "tester_probe_sn": "tester-probe",
         }
@@ -128,8 +127,6 @@ def test_failed_startup_reuses_firmware_already_sent_for_same_measurement(
 
 def test_sent_provision_state_reuse_requires_measurement_and_matching_firmware() -> None:
     required = {
-        "project_name": "ncp_ble_dut",
-        "slcp": "ncp_ble_dut.slcp",
         "board": "brd4182a",
         "probe_sn": "dut-probe",
         "sha256": "dut-hash",

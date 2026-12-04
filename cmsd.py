@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import argparse
 import errno
+import filecmp
 import json
 import os
 import platform
@@ -34,6 +35,7 @@ from cms_bench import (
     DEFAULT_CONSOLE_EVENT_MAX_BYTES,
     DEFAULT_CONSOLE_LOG_MAX_BYTES,
     DEFAULT_EXECUTION_TIMEOUT_S,
+    CANCEL_REQUEST_FILENAME,
     BenchSession,
     CMSBench,
     CMS_BENCH_CONFIG,
@@ -75,6 +77,7 @@ from cms_protocol import (
     test_case_identity_from_dict,
     variable_filters_from_dicts,
 )
+from cms_system import cleanup_measurement_process_groups
 from utils.config_loader import validate_test_config_data, validate_test_config_set_data
 
 
@@ -120,7 +123,7 @@ LIVE_RUNTIME_ARTIFACT_NAMES = frozenset(
 
 def _should_upload_results_to_database(mode: MeasurementMode | str) -> bool:
     measurement_mode = mode if isinstance(mode, MeasurementMode) else MeasurementMode(str(mode))
-    return measurement_mode is not MeasurementMode.DEBUG
+    return measurement_mode not in {MeasurementMode.DEBUG, MeasurementMode.DIFF}
 
 
 def _default_runtime_root() -> Path:
@@ -907,7 +910,7 @@ class CMSDaemon:
             self.reconstruct_interrupted_runtime_workspaces()
 
             identity, resources = load_bench_runtime_config(self.config.bench_config)
-            if resources.joulescope_serial:
+            if resources.joulescope_id or resources.joulescope_serial:
                 if resources.joulescope_model not in {"js220", "js320"}:
                     if resources.joulescope_model:
                         raise ValueError(
@@ -1010,6 +1013,51 @@ class CMSDaemon:
             detected_identity=bench_report.detected_identity,
             commander_probe=bench_report.commander_probe,
         )
+
+    def _measurement_readiness_failure(self) -> str:
+        """Return a bounded health failure before accepting measurement work."""
+
+        if self.startup_error:
+            return self.startup_error
+        # The daemon calls initialize() before serving client requests. Keep
+        # direct, uninitialized CMSDaemon use available to existing local
+        # callers, while failing closed after an actual startup failure.
+        if not self.initialized:
+            return ""
+
+        if self.bench is None:
+            self._bench_health()
+        if self.bench is None:
+            return "bench is unavailable"
+
+        joulescope_check = self.bench.check_joulescope_communication()
+        if joulescope_check.status is not BenchCheckStatus.PASS:
+            detail = joulescope_check.summary
+            if joulescope_check.detail:
+                detail += f" ({joulescope_check.detail})"
+            resources = getattr(self.bench, "resources", None)
+            model = str(getattr(resources, "joulescope_model", "")).strip().upper()
+            device = model or "Joulescope"
+            return (
+                f"{device} is not ready. Check the CMS Bench configuration and "
+                f"the connected device: {detail}"
+            )
+
+        report = self.get_health()
+        failed_checks = [
+            check
+            for check in report.checks
+            if check.status is BenchCheckStatus.FAIL
+        ]
+        if failed_checks:
+            return "; ".join(
+                f"{check.name}: {check.summary}"
+                + (f" ({check.detail})" if check.detail else "")
+                for check in failed_checks
+            )
+        if report.state is not BenchState.IDLE:
+            return f"bench is not idle (state={report.state.value}): {report.summary}"
+        return ""
 
     def get_status(self) -> dict[str, Any]:
         """Return daemon state, bench state, and staged file paths."""
@@ -1562,6 +1610,19 @@ class CMSDaemon:
 
         return self.current_differential_firmware
 
+    def _release_consumed_differential_stage(
+        self,
+        stage: StagedDifferentialFirmware,
+    ) -> None:
+        """Release a completed stage without clearing a replacement stage."""
+
+        current_stage = self.current_differential_firmware
+        if current_stage is stage:
+            self.current_differential_firmware = None
+        elif current_stage is not None and current_stage.runtime_dir == stage.runtime_dir:
+            return
+        self._release_staging_workspace(stage.runtime_dir)
+
     @staticmethod
     def _release_staging_workspace(runtime_dir: Path) -> None:
         """Release a superseded or failed staging candidate without raising."""
@@ -1633,13 +1694,6 @@ class CMSDaemon:
             path=destination,
             result_type=ResultType.CAMPAIGN,
         )
-
-    def _release_consumed_differential_stage(self, staging: StagedDifferentialFirmware) -> None:
-        """Release a consumed stage only after completed-run evidence is published."""
-
-        if self.current_differential_firmware is staging:
-            self.current_differential_firmware = None
-            self._release_staging_workspace(staging.runtime_dir)
 
     def retain_differential_pass_records(
         self,
@@ -1756,6 +1810,7 @@ class CMSDaemon:
         mode: str,
         feature: str,
         config: str = "default",
+        samples: int = 1,
         config_hash: str = "",
         custom_config_data: dict[str, Any] | None = None,
         custom_config_set_data: list[dict[str, Any]] | None = None,
@@ -1765,6 +1820,24 @@ class CMSDaemon:
         debug_artifact_streaming: bool = False,
     ) -> MeasurementResult:
         """Start a test in the background using the current staged firmware."""
+
+        if type(samples) is not int or samples < 1:
+            return _staged_test_failure("samples must be a positive integer")
+        if mode != MeasurementMode.DIFF.value and samples != 1:
+            return _staged_test_failure("samples are only supported with diff mode")
+        if mode == MeasurementMode.DIFF.value:
+            if config != "default":
+                return _staged_test_failure(
+                    "differential sampling only supports the default config"
+                )
+            if variable_filters:
+                return _staged_test_failure(
+                    "differential sampling does not support variable filters"
+                )
+            if custom_config_data is not None or custom_config_set_data is not None:
+                return _staged_test_failure(
+                    "differential sampling does not support custom configs"
+                )
 
         is_custom_config = config.strip().lower().replace("\\", "/") in {
             "custom",
@@ -1838,6 +1911,7 @@ class CMSDaemon:
         request.selector.custom_config_data = custom_config_data
         request.selector.custom_config_set_data = custom_config_set_data
         request.selector.variable_filters = variable_filters
+        request.samples = samples
         request.upload_results_to_database = _should_upload_results_to_database(request.mode)
         request.debug_artifact_streaming = debug_artifact_streaming
         request.identity = None
@@ -1849,6 +1923,18 @@ class CMSDaemon:
                 differential_staging.runtime_dir,
             )
         identity = self._assign_execution_identity(request, run_name)
+
+        readiness_error = self._measurement_readiness_failure()
+        if readiness_error:
+            return MeasurementResult(
+                measurement_id=request.request_id,
+                state=MeasurementState.FAILED,
+                finished_at=datetime.utcnow(),
+                progress_percent=100,
+                current_step=MeasurementState.FAILED.value,
+                message=f"bench readiness check failed: {readiness_error}",
+                identity=identity,
+            )
 
         started = MeasurementResult(
             measurement_id=request.request_id,
@@ -1874,6 +1960,7 @@ class CMSDaemon:
                 ),
                 "differential_staging": differential_staging,
                 "identity_assigned": True,
+                "hardware_readiness_verified": True,
             },
             daemon=True,
         )
@@ -1896,6 +1983,9 @@ class CMSDaemon:
             max_console_log_bytes=self.config.max_console_log_bytes,
             max_console_event_bytes=self.config.max_console_event_bytes,
             execution_timeout_s=self.config.execution_timeout_s,
+            cancellation_request_file=(
+                expected_runtime_dir / CANCEL_REQUEST_FILENAME
+            ),
             cancel_event=self.cancellation_events.setdefault(
                 request.request_id,
                 threading.Event(),
@@ -1993,11 +2083,80 @@ class CMSDaemon:
         cancel_event = self.cancellation_events.get(measurement_id)
         if self.active_measurement_id != measurement_id or cancel_event is None:
             return result
+        cancellation_file = (
+            self._runtime_workspace_path(measurement_id) / CANCEL_REQUEST_FILENAME
+        )
+        try:
+            cancellation_file.parent.mkdir(parents=True, exist_ok=True)
+            cancellation_file.touch(exist_ok=True)
+        except OSError as exc:
+            # The worker will see the event and fall back to its owned process
+            # group if it cannot publish the graceful stop request either.
+            result.message = f"cancellation request could not be persisted: {exc}"
+            self.measurements[measurement_id] = result
+            self.cancelled_measurements.add(measurement_id)
+            cancel_event.set()
+            return result
         cancel_event.set()
         result.message = "cancellation requested"
         self.measurements[measurement_id] = result
         self.cancelled_measurements.add(measurement_id)
         return result
+
+    def _verify_measurement_process_groups(
+        self,
+        measurement_id: str,
+        runtime_dir: Path,
+        *,
+        release_bench: bool = True,
+    ) -> None:
+        """Clean and verify this measurement's process groups before bench release."""
+
+        event_stream: MeasurementEventStream | None = None
+        try:
+            event_stream = MeasurementEventStream(
+                measurement_id,
+                MeasurementRuntimePaths.from_root(runtime_dir),
+                max_console_bytes=self.config.max_console_event_bytes,
+            )
+            process_group_ids, terminated_pids = cleanup_measurement_process_groups(
+                runtime_dir
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            detail = f"measurement process cleanup failed: {exc}"
+            if self.bench is not None:
+                self.bench.cleanup_error = detail
+                self.bench.state = BenchState.ERROR
+            if event_stream is not None:
+                try:
+                    event_stream.append_lifecycle(
+                        "process_group_cleanup_failed",
+                        error=detail,
+                    )
+                except OSError:
+                    pass
+            raise RuntimeError(detail) from exc
+
+        if event_stream is not None:
+            try:
+                event_stream.append_lifecycle(
+                    "process_groups_verified",
+                    process_group_ids=list(process_group_ids),
+                    terminated_pids={
+                        str(group_id): list(pids)
+                        for group_id, pids in terminated_pids.items()
+                    },
+                )
+            except OSError:
+                pass
+
+        if (
+            release_bench
+            and self.bench is not None
+            and self.bench.state in {BenchState.BUSY, BenchState.TESTING}
+        ):
+            self.bench.cleanup_error = ""
+            self.bench.state = BenchState.IDLE
 
     def execute_measurement(
         self,
@@ -2005,6 +2164,7 @@ class CMSDaemon:
         staged_runtime_dir: Path | None = None,
         differential_staging: StagedDifferentialFirmware | None = None,
         identity_assigned: bool = False,
+        hardware_readiness_verified: bool = False,
     ) -> MeasurementResult:
         """Run one V1 synchronous measurement path."""
 
@@ -2025,6 +2185,41 @@ class CMSDaemon:
             self._assign_execution_identity(request, requested_run_name)
         else:
             self._assign_execution_identity(request)
+        if self.bench is not None and (
+            self.bench.state is BenchState.ERROR or self.bench.cleanup_error
+        ):
+            error_detail = self.bench.cleanup_error or self.bench.startup_error
+            message = "bench is in ERROR state; measurement execution is blocked"
+            if error_detail:
+                message += f": {error_detail}"
+            return self.publish_results(
+                MeasurementResult(
+                    measurement_id=request.request_id,
+                    state=MeasurementState.FAILED,
+                    started_at=datetime.utcnow(),
+                    finished_at=datetime.utcnow(),
+                    progress_percent=100,
+                    current_step=MeasurementState.FAILED.value,
+                    message=message,
+                    identity=request.identity,
+                )
+            )
+        if not hardware_readiness_verified:
+            readiness_error = self._measurement_readiness_failure()
+            if readiness_error:
+                now = datetime.utcnow()
+                return self.publish_results(
+                    MeasurementResult(
+                        measurement_id=request.request_id,
+                        state=MeasurementState.FAILED,
+                        started_at=now,
+                        finished_at=now,
+                        progress_percent=100,
+                        current_step=MeasurementState.FAILED.value,
+                        message=f"bench readiness check failed: {readiness_error}",
+                        identity=request.identity,
+                    )
+                )
         self.measurement_accept(request)
         runtime_dir = self.create_runtime_workspace(request.request_id)
         if differential_staging is not None:
@@ -2033,6 +2228,7 @@ class CMSDaemon:
                 runtime_dir,
                 differential_staging,
             )
+        result: MeasurementResult | None = None
         try:
             self._update_measurement(
                 request.request_id,
@@ -2092,6 +2288,35 @@ class CMSDaemon:
                 message=str(exc),
                 identity=request.identity,
             )
+        finally:
+            if self.bench is not None and self.bench.state is BenchState.TESTING:
+                try:
+                    self._verify_measurement_process_groups(
+                        request.request_id,
+                        runtime_dir,
+                    )
+                except RuntimeError as cleanup_exc:
+                    if result is None:
+                        result = MeasurementResult(
+                            measurement_id=request.request_id,
+                            state=MeasurementState.FAILED,
+                            started_at=datetime.utcnow(),
+                            finished_at=datetime.utcnow(),
+                            progress_percent=100,
+                            current_step=MeasurementState.FAILED.value,
+                            message=str(cleanup_exc),
+                            identity=request.identity,
+                        )
+                    else:
+                        result.state = MeasurementState.FAILED
+                        result.finished_at = datetime.utcnow()
+                        result.progress_percent = 100
+                        result.current_step = MeasurementState.FAILED.value
+                        result.message = "; ".join(
+                            part for part in (result.message, str(cleanup_exc)) if part
+                        )
+        if result is None:
+            raise RuntimeError("measurement execution ended without a result")
         return self.publish_results(result)
 
     def _execute_differential_measurement(
@@ -2145,6 +2370,11 @@ class CMSDaemon:
                 session.console_relay = top_level_events
                 self.bench.report_differential_firmware_selection(session)
                 pass_result = self.bench.measurement_run(session, active_root=campaign.active_root)
+                self._verify_measurement_process_groups(
+                    request.request_id,
+                    session.runtime_dir,
+                    release_bench=False,
+                )
                 pass_results.append(pass_result)
                 pass_record = _differential_pass_record(variant, pass_result, session.runtime_dir)
                 pass_records.append(pass_record)
@@ -2232,8 +2462,21 @@ class CMSDaemon:
                 identity=request.identity,
                 artifacts=artifacts,
             )
+        if self.bench is not None and self.bench.state is BenchState.TESTING:
+            try:
+                self._verify_measurement_process_groups(
+                    request.request_id,
+                    runtime_dir,
+                )
+            except RuntimeError as cleanup_exc:
+                result.state = MeasurementState.FAILED
+                result.finished_at = datetime.utcnow()
+                result.progress_percent = 100
+                result.current_step = MeasurementState.FAILED.value
+                result.message = "; ".join(
+                    part for part in (result.message, str(cleanup_exc)) if part
+                )
         published = self.publish_results(result)
-        self._release_consumed_differential_stage(staging)
         return published
 
     def create_app(self) -> Any:
@@ -2321,6 +2564,7 @@ class CMSDaemon:
                 mode=str(request.get("mode", "default")),
                 feature=str(request.get("feature", "")),
                 config=str(request.get("config", "default")),
+                samples=request.get("samples", 1),
                 config_hash=str(request.get("config_hash", "")),
                 custom_config_data=request.get("custom_config_data"),
                 custom_config_set_data=request.get("custom_config_set_data"),
@@ -3253,6 +3497,8 @@ def _staged_firmware_summary(
             "name": firmware.sisdk_name,
             "source": firmware.sisdk_source,
             "version": firmware.sisdk_version,
+            "artifactory_version": firmware.sisdk_artifactory_version,
+            "artifactory_build": firmware.sisdk_artifactory_build,
             "commit": firmware.sisdk_commit,
             "hash": firmware.sisdk_hash,
         },
@@ -3450,7 +3696,26 @@ def _write_differential_firmware_payloads(
             + "\n",
             encoding="utf-8",
         )
-        staged_root.replace(destination_root)
+        try:
+            staged_root.rename(destination_root)
+        except OSError:
+            if not destination_root.is_dir() or destination_root.is_symlink():
+                raise
+            staged_files = {
+                path.relative_to(staged_root): path
+                for path in staged_root.rglob("*")
+                if path.is_file()
+            }
+            destination_files = {
+                path.relative_to(destination_root): path
+                for path in destination_root.rglob("*")
+                if path.is_file()
+            }
+            if staged_files.keys() != destination_files.keys() or any(
+                not filecmp.cmp(path, destination_files[relative_path], shallow=False)
+                for relative_path, path in staged_files.items()
+            ):
+                raise
     except Exception:
         shutil.rmtree(temporary_root, ignore_errors=True)
         raise

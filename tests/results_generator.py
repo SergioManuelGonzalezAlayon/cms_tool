@@ -27,6 +27,7 @@ class ResultContext:
     config_data: dict = field(default_factory=dict)
     supply_v: float | None = None
     campaign_id: str | None = None
+    sample_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,8 @@ def _result_storage_metadata(
         "board": firmware.get("board"),
         "board_revision": board_revision,
         "serial_number": firmware.get("serial_number"),
+        "sisdk_artifactory_version": firmware.get("sisdk_artifactory_version"),
+        "sisdk_artifactory_build": firmware.get("sisdk_artifactory_build"),
         "test_name": test_name,
         "config_name": config_name,
     }
@@ -212,7 +215,21 @@ def _result_phy(test_name: str, advertiser: dict, scanner: dict, connection: dic
     return advertiser.get("phy") or connection.get("phy") or scanner.get("phy")
 
 
+def _dut_firmware_role(firmware: dict) -> str | None:
+    role = firmware.get("firmware_role")
+    if role in {"dcdc", "no_dcdc"}:
+        return role
+    slcp_name = str(firmware.get("dut_slcp", "")).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return {
+        "ncp_ble_dut_dcdc.slcp": "dcdc",
+        "ncp_ble_dut.slcp": "no_dcdc",
+    }.get(slcp_name)
+
+
 def _upload_application_variant(firmware: dict) -> str:
+    role = _dut_firmware_role(firmware)
+    if role:
+        return "dcdc" if role == "dcdc" else "nodcdc"
     application_variants = {
         "ncp_ble_dut_dcdc.slcp": "dcdc",
         "ncp_ble_dut.slcp": "nodcdc",
@@ -241,6 +258,7 @@ def _upload_metadata(
         return {
             "cms_bench_id": bench["bench_id"],
             "sisdk_version": firmware["sisdk_version"],
+            "sisdk_artifactory_build": firmware.get("sisdk_artifactory_build", ""),
             "part_number": firmware["part_number"],
             "board": firmware["board"],
             "board_revision": firmware["board_revision"],
@@ -265,11 +283,13 @@ def upload_result_json_to_database(
     application_variant: object,
     test_case: object,
     measured_at: str,
+    sisdk_artifactory_build: object = "",
 ):
     return upload_result_file_to_database(
         result_json_path,
         cms_bench_id=cms_bench_id,
         sisdk_version=sisdk_version,
+        sisdk_artifactory_build=sisdk_artifactory_build,
         part_number=part_number,
         board=board,
         board_revision=board_revision,
@@ -294,6 +314,7 @@ def upload_result_file_to_database(
     application_variant: object,
     test_case: object,
     measured_at: str,
+    sisdk_artifactory_build: object = "",
 ):
     from s3_upload import upload_file_to_data_lake
 
@@ -301,6 +322,7 @@ def upload_result_file_to_database(
         result_file_path,
         cms_bench_id=cms_bench_id,
         sisdk_version=sisdk_version,
+        sisdk_artifactory_build=sisdk_artifactory_build,
         part_number=part_number,
         board=board,
         board_revision=board_revision,
@@ -491,6 +513,14 @@ def _select_plot_window(
 
 def _read_streaming_reports(result: ProfileResult) -> tuple[list[dict], list[dict]]:
     summary = []
+    streaming_stats_by_type = {
+        "Event": result.event_stats,
+        "Interval": result.interval_stats,
+        **{
+            f"Subevent_{label}": stats
+            for label, stats in result.subevent_stats.items()
+        },
+    }
     summary_columns = {
         "i_mean_ma": "I_mean_mA", "i_std_ma": "I_std_mA",
         "t_mean_us": "t_mean_us", "t_std_us": "t_std_us",
@@ -498,14 +528,18 @@ def _read_streaming_reports(result: ProfileResult) -> tuple[list[dict], list[dic
     }
     with Path(result.consolidated_csv).open(newline="", encoding="utf-8-sig") as handle:
         for row in csv.DictReader(handle):
-            summary.append({
+            summary_row = {
                 "meas_type": row["meas_type"],
                 "count": int(row["count"]) if row["count"] else None,
                 **{
                     target: float(row[source]) if row[source] else None
                     for target, source in summary_columns.items()
                 },
-            })
+            }
+            streaming_stats = streaming_stats_by_type.get(row["meas_type"])
+            if streaming_stats is not None:
+                summary_row["statistics"] = streaming_stats
+            summary.append(summary_row)
     windows = []
     with Path(result.deep_dive_csv).open(newline="", encoding="utf-8-sig") as handle:
         for row in csv.DictReader(handle):
@@ -540,6 +574,7 @@ def write_result_json(
     measured_at: str,
     campaign_id: str,
     supply_v: float | None,
+    sample_index: int = 0,
     retain_capture: bool = False,
     streaming_result: ProfileResult | None = None,
 ) -> Path:
@@ -566,6 +601,7 @@ def write_result_json(
     slcp_meta = _read_slcp_metadata(firmware.get("dut_slcp"))
     sdk_name = firmware.get("sisdk_name") or slcp_meta["sdk_name"]
     sdk_version = firmware.get("sisdk_version") or slcp_meta["sdk_version"]
+    chip_id = slcp_meta["chip_id"] or firmware.get("device") or firmware.get("part_number")
     mode, partition = _config_mode_and_partition(config_path)
     analyzer = (
         result_paths["analyzer"]
@@ -582,7 +618,8 @@ def write_result_json(
 
     if streaming_result is not None:
         result_summary, window_rows = _read_streaming_reports(streaming_result)
-        avg_current_ma = peak_current_ma = None
+        avg_current_ma = streaming_result.event_stats["current"]["mean"]
+        peak_current_ma = streaming_result.event_stats["max_current"]["mean"]
         subevent_stats = streaming_result.subevent_stats
     else:
         avg_current_ma = float(sum(profile["current"]["samples"]) / len(profile["current"]["samples"]) * 1e3)
@@ -625,7 +662,7 @@ def write_result_json(
             "dataset_id": f"ble_{firmware.get('board', 'unknown')}_{campaign_id}",
             "dataset_name": f"ble_{firmware.get('board', 'unknown')}",
             "wireless_stack": "BLE",
-            "chip_id": slcp_meta["chip_id"],
+            "chip_id": chip_id,
             "board_id": firmware.get("board"),
             "board_revision": storage["board_revision"],
             "part_number": storage["part_number"],
@@ -647,8 +684,7 @@ def write_result_json(
             "capture_policy": capture_policy,
         },
         "firmware": {
-            "dut_slcp": firmware.get("dut_slcp"),
-            "tester_slcp": firmware.get("tester_slcp"),
+            "firmware_role": _dut_firmware_role(firmware),
             "board": firmware.get("board"),
             "board_revision": storage["board_revision"],
             "brev": firmware.get("brev"),
@@ -657,11 +693,14 @@ def write_result_json(
             "serial_number": storage["serial_number"],
             "dut_sdk_name": sdk_name,
             "dut_sdk_version": sdk_version,
+            "dut_sdk_artifactory_version": firmware.get("sisdk_artifactory_version"),
+            "dut_sdk_artifactory_build": firmware.get("sisdk_artifactory_build"),
             "dut_sdk_source": firmware.get("sisdk_source"),
             "dut_sdk_commit": firmware.get("sisdk_commit"),
             "dut_sdk_hash": firmware.get("sisdk_hash"),
+            "sisdk_metadata": firmware.get("sisdk_metadata", {"status": "unavailable", "reason": "metadata missing"}),
             "dut_xapi_sha256": firmware.get("xapi_file_hash"),
-            "dut_chip_id": slcp_meta["chip_id"],
+            "dut_chip_id": chip_id,
             "tester_sdk_name": None,
             "tester_sdk_version": None,
             "tester_chip_id": None,
@@ -674,6 +713,8 @@ def write_result_json(
             "tx_payload_length_bytes": advertiser.get("payload") or connection.get("tx_payload_length"),
             "rx_payload_length_bytes": connection.get("rx_payload_length") or pawr.get("rx_payload_length"),
         },
+        "test_configuration": {key: value for key, value in config_data.items()
+                               if key not in ("firmware", "bench")},
         "result_metric": {
             "avg_current_ma": avg_current_ma,
             "peak_current_ma": peak_current_ma,
@@ -682,11 +723,11 @@ def write_result_json(
             "cpu_current_ma": None,
             "metric_status": {
                 "avg_current_ma": (
-                    "unavailable_from_streaming_result" if streaming_result is not None
+                    "measured_from_streaming_event_current_mean" if streaming_result is not None
                     else "measured_from_global_capture"
                 ),
                 "peak_current_ma": (
-                    "unavailable_from_streaming_result" if streaming_result is not None
+                    "measured_from_streaming_event_max_current_mean" if streaming_result is not None
                     else "measured_from_capture_peak"
                 ),
                 "rx_current_ma": "derived_from_analyzer_label" if rx_current_ma is not None else "unavailable",
@@ -698,6 +739,10 @@ def write_result_json(
         "test_result_window": window_rows,
         "artifact_ref": artifact_refs,
     }
+    if "variant" in firmware:
+        record["firmware"]["variant"] = firmware["variant"]
+    if sample_index:
+        record["test_run"]["sample_index"] = sample_index
     result_json_path.write_text(json.dumps(_json_ready(record), indent=2) + "\n", encoding="utf-8")
     return result_json_path
 
@@ -730,12 +775,14 @@ class ResultGenerator:
         config_path: Path,
         config_data: dict,
         supply_v: float | None,
+        sample_index: int = 0,
     ) -> None:
         self.context.test_name = test_name
         self.context.config_name = config_name
         self.context.config_path = config_path
         self.context.config_data = config_data
         self.context.supply_v = supply_v
+        self.context.sample_index = sample_index
 
     def build_streaming_profile_config(
         self, *, output_root: Path = Path("artifacts"),
@@ -799,6 +846,7 @@ class ResultGenerator:
                 measured_at=effective_measured_at,
                 campaign_id=self.context.campaign_id,
                 supply_v=self.context.supply_v,
+                sample_index=self.context.sample_index,
                 retain_capture=self.retain_captures_for_debug,
                 streaming_result=streaming_result,
             )

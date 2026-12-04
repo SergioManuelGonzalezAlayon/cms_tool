@@ -155,10 +155,10 @@ def test_tests_command_hides_debug_mode(capsys, monkeypatch):
     exit_code = cms_client.main(["tests"])
 
     assert exit_code == 0
-    assert capsys.readouterr().out == "modes: default, full_sweep, diff\n"
+    assert capsys.readouterr().out == "modes: default, full_sweep, diff\nno tests available\n"
 
 
-def test_health_command_prints_endpoint_and_detected_dut_identity(capsys, monkeypatch):
+def test_health_command_prints_concise_bench_and_hardware_summary(capsys, monkeypatch):
     report = BenchHealthReport(
         state=BenchState.IDLE,
         identity=BenchIdentity(bench_id="cms-bench-001"),
@@ -186,11 +186,10 @@ def test_health_command_prints_endpoint_and_detected_dut_identity(capsys, monkey
 
     output = capsys.readouterr().out
     assert "endpoint: http://cms-bench-001:8000" not in output
-    assert "bench_id: cms-bench-001" in output
-    assert "detected_radio_board: BRD4182A Rev. B06 (serial 212300218)" in output
-    assert "detected_target_device: EFR32MG22C224F512IM40-C" in output
-    assert "detected_dut_jlink_serial: 440365029" in output
-    assert "detected_vcom_supported: true" in output
+    assert "HEALTH PASS" in output
+    assert "bench: cms-bench-001 | state: idle" in output
+    assert "hardware: BRD4182A Rev. B06 / EFR32MG22C224F512IM40-C" in output
+    assert "checks: 0 total | PASS 0 | WARN 0 | FAIL 0" in output
 
 
 def test_client_config_loads_optional_named_bench_endpoints(tmp_path):
@@ -503,7 +502,6 @@ def test_build_derives_sisdk_version_from_the_selected_package(tmp_path, monkeyp
         targets=[],
         sdk_package_path="",
         build_root="",
-        bootloader_slcp="",
     )
 
     assert _run_local_build(args, str(config_path)) == 0
@@ -537,7 +535,6 @@ def test_diff_build_passes_preflight_flag_without_rewriting_normal_sdk_config(tm
         targets=[],
         sdk_package_path="",
         build_root="",
-        bootloader_slcp="",
         diff=True,
     )
 
@@ -550,6 +547,130 @@ def test_build_parser_accepts_diff_preflight():
     args = build_cli_parser().parse_args(["BUILD", "--diff"])
 
     assert args.diff is True
+
+
+def test_build_parser_accepts_per_variant_artifactory_options():
+    args = build_cli_parser().parse_args(
+        [
+            "BUILD", "--diff", "--artifactory",
+            "--sisdkv1", "2025.12", "--v1build", "1200",
+            "--sisdk2", "2026.12", "--v2build", "1357",
+        ]
+    )
+
+    assert args.sisdkv1 == "2025.12"
+    assert args.v1build == "1200"
+    assert args.sisdkv2 == "2026.12"
+    assert args.v2build == "1357"
+
+
+def test_build_parser_accepts_sdk_profile_and_artifactory_overrides():
+    args = build_cli_parser().parse_args(
+        [
+            "BUILD",
+            "--device",
+            "dut_dcdc",
+            "--sisdk-version",
+            "2026.12",
+            "-bn",
+            "1357",
+        ]
+    )
+
+    assert args.device == "dut_dcdc"
+    assert args.sisdk_version == "2026.12"
+    assert args.build_number == "1357"
+
+
+def test_artifactory_build_forwards_sdk_and_device_profile_overrides(tmp_path, monkeypatch):
+    config_path = tmp_path / "cms_client_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "daemon": {"scheme": "http", "host": "127.0.0.1", "port": 8000},
+                "artifactory": {"version": "2025.12", "build": "1234"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(cms_client.subprocess, "run", fake_run)
+    args = argparse.Namespace(
+        action="build",
+        targets=[],
+        sdk_package_path="",
+        build_root="",
+        artifactory=True,
+        diff=False,
+        sisdk_version="2026.12",
+        build_number="1357",
+        device="dut_dcdc",
+    )
+
+    assert _run_local_build(args, str(config_path)) == 0
+    command = captured["command"]
+    assert "--artifactory" in command
+    assert command[command.index("--sisdk-version") + 1] == "2026.12"
+    assert command[command.index("--build-number") + 1] == "1357"
+    assert command[command.index("--device") + 1] == "dut_dcdc"
+
+
+def test_artifactory_diff_requires_both_build_numbers_from_cli_or_config(
+    tmp_path,
+) -> None:
+    config_path = tmp_path / "cms_client_config.json"
+    config_path.write_text(
+        json.dumps({"diff": {"sisdkv1": "2025.12", "sisdkv2": "2026.12", "v1build": "1200"}}),
+        encoding="utf-8",
+    )
+    args = build_cli_parser().parse_args(["BUILD", "--diff", "--artifactory"])
+
+    with pytest.raises(RuntimeError, match="--v2build or diff.v2build"):
+        _run_local_build(args, str(config_path))
+
+
+def test_artifactory_diff_forwards_cli_overrides_and_uses_config_fallbacks(
+    tmp_path, monkeypatch
+):
+    config_path = tmp_path / "cms_client_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "artifactory": {"version": "2025.12", "build": "1234"},
+                "diff": {
+                    "sisdkv1": "2025.12",
+                    "v1build": "1200",
+                    "sisdkv2": "2026.12",
+                    "v2build": "1357",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(cms_client.subprocess, "run", fake_run)
+    args = build_cli_parser().parse_args(
+        ["BUILD", "--diff", "--artifactory", "--sisdkv1", "2026.1", "--v1build", "9999"]
+    )
+
+    assert _run_local_build(args, str(config_path)) == 0
+    command = captured["command"]
+    assert "--diff" in command
+    assert "--artifactory" in command
+    assert command[command.index("--sisdkv1") + 1] == "2026.1"
+    assert command[command.index("--v1build") + 1] == "9999"
+    assert "--sisdkv2" not in command
+    assert "--v2build" not in command
 
 
 def test_run_test_sends_requested_run_name_to_daemon():
@@ -964,8 +1085,8 @@ def test_measurement_display_includes_run_identity(capsys):
     )
 
     output = capsys.readouterr().out
-    assert "run_name: Nightly Beacon Run" in output
-    assert "created_at: 2026-08-18T09:30:00+00:00" in output
+    assert "run: Nightly Beacon Run" in output
+    assert "created: 2026-08-18T09:30:00+00:00" in output
 
 
 def test_measurement_display_can_force_or_disable_color(capsys):

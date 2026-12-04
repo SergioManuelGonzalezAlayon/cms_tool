@@ -8,6 +8,7 @@ from bgapi.bglib import BGLib
 from bgapi.serialconnector import SerialConnector
 from joulescope_interface import JoulescopeDev, JoulescopeUsbReset
 from utils.bgapi_utils import *
+from utils.bgapi_utils import PAWRConfig as PAWRConfigType
 from conftest import *
 
 # TODO - BGAPI device interfaces in pytest so that we can use the HWMux thingy
@@ -16,6 +17,7 @@ MAX_TEST_RETRY_WAIT = 1.0
 DUT_OPEN_RETRIES = 5
 DUT_OPEN_RETRY_SLEEP_S = 1.0
 DEVICE_OPEN_RETRIES = 5
+BLE_EVENT_NUM = 11
 log = logging.getLogger(__name__)
 
 
@@ -54,13 +56,34 @@ def open_ble_dev(dev,
                  retry_sleep_s=0.5,
                  boot_event_timeout=5,
                  boot_max_time=10,
-                 awake_event_timeout=5,
-                 awake_max_time=10):
+                 awake_event_timeout=0.2,
+                 awake_max_time=1.0):
     last_error = None
 
     for attempt in range(1, open_retries + 1):
         try:
+            if wakeUp is not None:
+                # Wake before opening BGAPI: a sleeping NCP may not process reboot.
+                wakeUp.setDUTAwake()
+
             dev.open()
+            if wakeUp is not None:
+                try:
+                    bgapi_check_event(
+                        dev,
+                        "system",
+                        "awake",
+                        lambda evt: True,
+                        eventTimeout=awake_event_timeout,
+                        maxTime=awake_max_time,
+                    )
+                except BGAPIEventTimeoutError:
+                    # system.awake is sent when the NCP exits sleep, but not
+                    # necessarily when the wake line is asserted on an awake NCP.
+                    log.debug("No system.awake event; checking whether the NCP is already responsive")
+
+            # A response is also the awake handshake when no awake event is emitted.
+            dev.bt.system.hello()
             dev.bt.system.reboot()
             bgapi_check_event(
                 dev,
@@ -70,17 +93,12 @@ def open_ble_dev(dev,
                 eventTimeout=boot_event_timeout,
                 maxTime=boot_max_time,
             )
-
             if wakeUp is not None:
+                # Reboot resets the NCP wake state; generate a fresh wake edge.
                 wakeUp.setDUTAwake()
-                bgapi_check_event(
-                    dev,
-                    "system",
-                    "awake",
-                    lambda evt: True,
-                    eventTimeout=awake_event_timeout,
-                    maxTime=awake_max_time,
-                )
+            # Wait 200ms before testing the BGAPI traffic.
+            sleep(0.2)
+            dev.bt.system.hello()
 
             if attempt > 1:
                 log.info("BLE open/reset recovered on attempt %d/%d", attempt, open_retries)
@@ -282,7 +300,7 @@ def DUTAdvConfig(DUT,
     log.info("DUT Advertiser configured")
 
     DUT.bt.advertiser.set_tx_power(config.set, config.tx_power)
-    
+
     DUT.bt.extended_advertiser.set_phy(
         config.set,
         config.primary_phy,
@@ -390,11 +408,16 @@ def DUTScanStart(DUT,
 
 
 @pytest.fixture
+def PAWRConfig(Config) -> PAWRConfigType:
+    return dataclass_from_dict(PAWRConfigType, Config.get("pawr", {}))
+
+
+@pytest.fixture
 def DUTPAwRStart(DUT,
                  DUTAdvConfig,
-                 Config):
+                 PAWRConfig: PAWRConfigType):
     started = False
-    pawr_cfg = dataclass_from_dict(PAWRConfig, Config.get("pawr", {}))
+    pawr_cfg = PAWRConfig
 
     def _start(*, flags=0):
         nonlocal started
@@ -456,15 +479,25 @@ def DUTPAwRStart(DUT,
 
 
 @pytest.fixture
-def DUTScanSync(DUT):
+def DUTScanSync(DUT, Config, PAWRConfig: PAWRConfigType):
     """Configure DUT PAwR synchronization with a specific advertiser."""
     started = False
     sync_handle = None
+    pawr_cfg = PAWRConfig
 
-    def _start(*, address, address_type, adv_sid=0, skip=0, timeout=200, reporting_mode=None):
+    def _start(*, address, address_type, adv_sid=0, skip=0, timeout=None, reporting_mode=None):
         nonlocal started, sync_handle
+        if timeout is None:
+            timeout = Config.get("sync", {}).get("timeout", 200)
         if reporting_mode is None:
-            reporting_mode = DUT.bt.sync.REPORTING_MODE_REPORT_ALL
+            configured_mode = str(
+                Config.get("sync", {}).get("reporting_mode", "REPORT_ALL")
+            ).strip().upper()
+            configured_mode = configured_mode.removeprefix("REPORT_")
+            reporting_mode = getattr(
+                DUT.bt.sync,
+                f"REPORTING_MODE_REPORT_{configured_mode}",
+            )
 
         rsp = DUT.bt.sync_scanner.set_sync_parameters(skip, timeout, reporting_mode)
         assert rsp.result == 0
@@ -478,6 +511,7 @@ def DUTScanSync(DUT):
         rsp = DUT.bt.sync_scanner.open(address, address_type, adv_sid)
         assert rsp.result == 0
         sync_handle = rsp.sync
+        started = True
         log.info(
             "DUT sync open requested: sync=%s address=%s address_type=%s adv_sid=%s",
             sync_handle,
@@ -487,18 +521,31 @@ def DUTScanSync(DUT):
         )
 
         try:
-            bgapi_check_event(
+            opened_evt = bgapi_check_event(
                 DUT,
                 "pawr_sync",
                 "opened",
-                lambda evt: evt.sync == sync_handle,
+                lambda evt: (
+                    evt.sync == sync_handle
+                    and evt.address == address
+                    and evt.address_type == address_type
+                    and evt.adv_sid == adv_sid
+                ),
                 eventTimeout=1,
                 maxTime=10,
             )
-            log.info("DUT PAwR sync opened")
-
+            sync_handle = opened_evt.sync
+            log.info(
+                "DUT PAwR sync opened: sync=%s address=%s address_type=%s adv_sid=%s",
+                sync_handle,
+                _format_bd_addr(opened_evt.address),
+                opened_evt.address_type,
+                opened_evt.adv_sid,
+            )
         except BGAPIEventTimeoutError:
-            bgapi_check_event(
+            if reporting_mode == DUT.bt.sync.REPORTING_MODE_REPORT_NONE:
+                raise
+            report_evt = bgapi_check_event(
                 DUT,
                 "pawr_sync",
                 "subevent_report",
@@ -506,9 +553,20 @@ def DUTScanSync(DUT):
                 eventTimeout=1,
                 maxTime=10,
             )
+            sync_handle = report_evt.sync
             log.info("DUT PAwR sync established via subevent reports")
 
         started = True
+        sync_subevents = bytes(range(pawr_cfg.num_subevents))
+        if not sync_subevents:
+            raise ValueError("PAwR observer requires at least one configured subevent")
+        rsp = DUT.bt.pawr_sync.set_sync_subevents(sync_handle, sync_subevents)
+        assert rsp.result == 0
+        log.info(
+            "DUT PAwR sync subevents selected: sync=%s subevents=%s",
+            sync_handle,
+            list(sync_subevents),
+        )
         return sync_handle
 
     yield _start
@@ -660,15 +718,24 @@ def TesterDiscoverPAwRAdvertiser(Tester,
     raise NotImplementedError("TesterDiscoverPAwRAdvertiser fixture is not implemented yet.")
 
 @pytest.fixture
-def TesterScanSync(Tester):
+def TesterScanSync(Tester, Config):
     """Configure tester PAwR synchronization with a specific advertiser."""
     started = False
     sync_handle = None
 
-    def _start(*, address, address_type, adv_sid=0, skip=0, timeout=200, reporting_mode=None):
+    def _start(*, address, address_type, adv_sid=0, skip=0, timeout=None, reporting_mode=None):
         nonlocal started, sync_handle
+        if timeout is None:
+            timeout = Config.get("sync", {}).get("timeout", 200)
         if reporting_mode is None:
-            reporting_mode = Tester.bt.sync.REPORTING_MODE_REPORT_ALL
+            configured_mode = str(
+                Config.get("sync", {}).get("reporting_mode", "REPORT_ALL")
+            ).strip().upper()
+            configured_mode = configured_mode.removeprefix("REPORT_")
+            reporting_mode = getattr(
+                Tester.bt.sync,
+                f"REPORTING_MODE_REPORT_{configured_mode}",
+            )
 
         rsp = Tester.bt.sync_scanner.set_sync_parameters(skip, timeout, reporting_mode)
         assert rsp.result == 0
@@ -682,6 +749,7 @@ def TesterScanSync(Tester):
         rsp = Tester.bt.sync_scanner.open(address, address_type, adv_sid)
         assert rsp.result == 0
         sync_handle = rsp.sync
+        started = True
         log.info(
             "Tester sync open requested: sync=%s address=%s address_type=%s adv_sid=%s",
             sync_handle,
@@ -691,29 +759,31 @@ def TesterScanSync(Tester):
         )
 
         try:
-            bgapi_check_event(
-                Tester,
-                "sync",
-                "closed",
-                lambda evt: _log_sync_event(evt),
-                eventTimeout=0.5,
-                maxTime=2,
-            )
-        except BGAPIEventTimeoutError:
-            log.info("No sync.closed event observed during initial sync debug window")
-
-        try:
-            bgapi_check_event(
+            opened_evt = bgapi_check_event(
                 Tester,
                 "pawr_sync",
                 "opened",
-                lambda evt: evt.sync == sync_handle,
+                lambda evt: (
+                    evt.sync == sync_handle
+                    and evt.address == address
+                    and evt.address_type == address_type
+                    and evt.adv_sid == adv_sid
+                ),
                 eventTimeout=1,
                 maxTime=10,
             )
-            log.info("Tester PAwR sync opened")
+            sync_handle = opened_evt.sync
+            log.info(
+                "Tester PAwR sync opened: sync=%s address=%s address_type=%s adv_sid=%s",
+                sync_handle,
+                _format_bd_addr(opened_evt.address),
+                opened_evt.address_type,
+                opened_evt.adv_sid,
+            )
         except BGAPIEventTimeoutError:
-            bgapi_check_event(
+            if reporting_mode == Tester.bt.sync.REPORTING_MODE_REPORT_NONE:
+                raise
+            report_evt = bgapi_check_event(
                 Tester,
                 "pawr_sync",
                 "subevent_report",
@@ -721,9 +791,9 @@ def TesterScanSync(Tester):
                 eventTimeout=1,
                 maxTime=10,
             )
+            sync_handle = report_evt.sync
             log.info("Tester PAwR sync established via subevent reports")
 
-        started = True
         return sync_handle
 
     yield _start
@@ -747,9 +817,9 @@ def TesterScanSync(Tester):
 @pytest.fixture
 def TesterPAwRStart(Tester,
                     TesterAdvConfig,
-                    Config):
+                    PAWRConfig: PAWRConfigType):
     started = False
-    pawr_cfg = dataclass_from_dict(PAWRConfig, Config.get("pawr", {}))
+    pawr_cfg = PAWRConfig
 
     def _start(*, flags=0):
         nonlocal started
@@ -835,14 +905,15 @@ def ConnectBLEDevices(Config):
         params = normalize_connection_parameters(params)
         sync_connection_config_actuals(Config, params)
         timeout_s = float(connection_ms_from_units(params.max_interval) / 1000)
+        connTimeout = 7 * timeout_s
         central_conn, peripheral_conn = connect_devices(
             central,
             peripheral,
             params,
             retry_sleep=retry_sleep,
             max_retries=max_retries,
-            connTimeout=max(5 * timeout_s, 10),
-            evtTimeout=max(timeout_s / 5, 0.2),
+            connTimeout=connTimeout,
+            evtTimeout=timeout_s / 5,
             restart_advertising=restart_advertising,
         )
         
@@ -883,6 +954,92 @@ def ConnectBLEDevices(Config):
         except Exception as exc:
             _log_fixture_cleanup_failure("BLE connection", exc)
 
+
+def test_firmware_smoke(Config, DUT, Tester, DUTAdvConfig, TesterScanConfig):
+    """Provision and exercise both NCPs without running a measurement capture."""
+
+    advertiser_set = DUTAdvConfig.set
+    advertiser_start_attempted = False
+    scanner_start_attempted = False
+    primary_error = None
+    cleanup_errors = []
+
+    try:
+        for role, device in (("DUT", DUT), ("Tester", Tester)):
+            response = device.bt.system.hello()
+            assert response.result == 0, (
+                f"{role} system.hello returned result {response.result}"
+            )
+            log.info("Firmware smoke BGAPI hello passed: role=%s", role)
+
+        advertiser_start_attempted = True
+        response = DUT.bt.extended_advertiser.start(
+            advertiser_set,
+            DUT.bt.extended_advertiser.CONNECTION_MODE_NON_CONNECTABLE,
+            0,
+        )
+        assert response.result == 0, (
+            f"DUT advertiser start returned result {response.result}"
+        )
+        log.info("Firmware smoke DUT advertiser start passed")
+
+        scan_mode = getattr(Tester.bt.scanner, "SCAN_MODE_SCAN_MODE_PASSIVE", 0)
+        scanner_config = TesterScanConfig(mode=scan_mode)
+        scanner_start_attempted = True
+        response = Tester.bt.scanner.start(
+            scanner_config.phy,
+            Tester.bt.scanner.DISCOVER_MODE_DISCOVER_OBSERVATION,
+        )
+        assert response.result == 0, (
+            f"Tester scanner start returned result {response.result}"
+        )
+        log.info("Firmware smoke Tester scanner start passed")
+    except Exception as exc:
+        primary_error = exc
+        raise
+    finally:
+        cleanup_actions = []
+        if scanner_start_attempted:
+            cleanup_actions.append(
+                ("Tester scanner stop", Tester.bt.scanner.stop)
+            )
+        if advertiser_start_attempted:
+            cleanup_actions.append(
+                (
+                    "DUT advertiser stop",
+                    lambda: DUT.bt.advertiser.stop(advertiser_set),
+                )
+            )
+        cleanup_actions.append(
+            (
+                "DUT advertiser delete",
+                lambda: DUT.bt.advertiser.delete_set(advertiser_set),
+            )
+        )
+
+        for operation, cleanup in cleanup_actions:
+            try:
+                response = cleanup()
+                assert response.result == 0, (
+                    f"{operation} returned result {response.result}"
+                )
+                log.info("Firmware smoke cleanup passed: operation=%s", operation)
+            except Exception as exc:
+                cleanup_errors.append((operation, exc))
+
+        if cleanup_errors:
+            details = "; ".join(
+                f"{operation}: {error}"
+                for operation, error in cleanup_errors
+            )
+            if primary_error is None:
+                raise RuntimeError(f"Firmware smoke cleanup failed: {details}") from cleanup_errors[0][1]
+            log.error(
+                "Firmware smoke cleanup also failed after %s: %s",
+                primary_error,
+                details,
+            )
+
 def test_legacy_beacon(JoulescopeDev,
                        DUT,
                        Tester,
@@ -894,7 +1051,7 @@ def test_legacy_beacon(JoulescopeDev,
     )
     TesterScanStart(
         discover_mode=Tester.bt.scanner.DISCOVER_MODE_DISCOVER_OBSERVATION,
-        phy=_discovery_scan_phy_for_advertiser(DUTLegAdvConfig.phy),
+        phy=_discovery_scan_phy_for_advertiser(DUTLegAdvConfig.primary_phy),
     )
 
     dut_addr = get_device_addr(DUT)
@@ -916,12 +1073,11 @@ def test_legacy_beacon(JoulescopeDev,
                 raise
             sleep(MAX_TEST_RETRY_WAIT)
 
-    n_events = 10
-    capture_s = float(advertising_ms_from_units(n_events * DUTLegAdvConfig.max_interval) / 1000)
+    capture_s = float(advertising_ms_from_units(BLE_EVENT_NUM * DUTLegAdvConfig.max_interval) / 1000)
     log.info(
         "Processing Joulescope profile: %.3f s (%d non-connectable legacy advertising events)",
         capture_s,
-        n_events,
+        BLE_EVENT_NUM,
     )
     JoulescopeDev.startPowerProfilingSession(capture_s)
 
@@ -957,12 +1113,11 @@ def test_beacon(JoulescopeDev,
             if attempt == MAX_TEST_RETRIES - 1:
                 raise
             sleep(MAX_TEST_RETRY_WAIT)
-    n_events = 10
-    capture_s = float(advertising_ms_from_units(n_events * DUTAdvConfig.max_interval) / 1000)
+    capture_s = float(advertising_ms_from_units(BLE_EVENT_NUM * DUTAdvConfig.max_interval) / 1000)
     log.info(
         "Running Validation streaming session: %.3f s (%d non-connectable extended advertising events)",
         capture_s,
-        n_events,
+        BLE_EVENT_NUM,
     )
     JoulescopeDev.startPowerProfilingSession(capture_s)
 
@@ -981,6 +1136,7 @@ def test_legacy_conn_adv(JoulescopeDev,
     )
 
     dut_addr = get_device_addr(DUT)
+    timeout_s = float(advertising_ms_from_units(DUTLegAdvConfig.max_interval) / 1000)
     for attempt in range(MAX_TEST_RETRIES):
         log.info("Connectable advertiser detection attempt %d/%d", attempt + 1, MAX_TEST_RETRIES)
         try:
@@ -989,6 +1145,8 @@ def test_legacy_conn_adv(JoulescopeDev,
                 "scanner",
                 "legacy_advertisement_report",
                 lambda evt: evt.address == dut_addr,
+                eventTimeout=timeout_s / 5,
+                maxTime=timeout_s*5
             )
             break
         except BGAPIEventTimeoutError:
@@ -996,8 +1154,7 @@ def test_legacy_conn_adv(JoulescopeDev,
                 raise
             sleep(MAX_TEST_RETRY_WAIT)
 
-    n_events = 10
-    capture_s = float(advertising_ms_from_units(n_events * DUTLegAdvConfig.max_interval) / 1000)
+    capture_s = float(advertising_ms_from_units(BLE_EVENT_NUM * DUTLegAdvConfig.max_interval) / 1000)
     JoulescopeDev.startPowerProfilingSession(capture_s)
 
 def test_conn_adv(JoulescopeDev,
@@ -1033,12 +1190,11 @@ def test_conn_adv(JoulescopeDev,
                 raise
             sleep(MAX_TEST_RETRY_WAIT)
 
-    n_events = 10
-    capture_s = float(advertising_ms_from_units(n_events * DUTAdvConfig.max_interval) / 1000)
+    capture_s = float(advertising_ms_from_units(BLE_EVENT_NUM * DUTAdvConfig.max_interval) / 1000)
     log.info(
         "Processing Joulescope profile: %.3f s (%d connectable extended advertising events)",
         capture_s,
-        n_events,
+        BLE_EVENT_NUM,
     )
     JoulescopeDev.startPowerProfilingSession(capture_s)
 
@@ -1057,8 +1213,7 @@ def test_conn_central(JoulescopeDev,
         restart_advertising=TesterAdvStart.restart,
     )
 
-    n_events = 10
-    capture_s = float(connection_ms_from_units(n_events * conn_params.max_interval) / 1000)
+    capture_s = float(connection_ms_from_units(BLE_EVENT_NUM * conn_params.max_interval) / 1000)
     log.info(f"Processing connection profile for {capture_s}s")
     JoulescopeDev.startPowerProfilingSession(capture_s)
 
@@ -1078,8 +1233,7 @@ def test_conn_peripheral(JoulescopeDev,
         restart_advertising=DUTAdvStart.restart,
     )
 
-    n_events = 10
-    capture_s = float(connection_ms_from_units(n_events * conn_params.max_interval) / 1000)
+    capture_s = float(connection_ms_from_units(BLE_EVENT_NUM * conn_params.max_interval) / 1000)
     log.info(f"Processing connection profile for {capture_s}s")
     JoulescopeDev.startPowerProfilingSession(capture_s)
 
@@ -1144,8 +1298,7 @@ def test_scanner(JoulescopeDev,
     )
     log.info("Scanner test expected advertisement received")
 
-    n_events = 10
-    capture_s = float(advertising_ms_from_units(n_events * scan_config.interval) / 1000)
+    capture_s = float(advertising_ms_from_units(BLE_EVENT_NUM * scan_config.interval) / 1000)
     JoulescopeDev.startPowerProfilingSession(capture_s)
 
 def test_PAwR_per(JoulescopeDev,
@@ -1154,7 +1307,8 @@ def test_PAwR_per(JoulescopeDev,
                   DUTAdvConfig,
                   DUTPAwRStart,
                   TesterScanStart,
-                  TesterScanSync):
+                  TesterScanSync,
+                  PAWRConfig: PAWRConfigType):
     dut_address = get_device_addr(DUT)
 
     TesterScanStart(
@@ -1218,8 +1372,8 @@ def test_PAwR_per(JoulescopeDev,
         adv_sid=adv_report.adv_sid,
     )
 
-    n_events = 10
-    capture_s = float(advertising_ms_from_units(n_events * DUTAdvConfig.max_interval) / 1000)
+    capture_s = BLE_EVENT_NUM * PAWRConfig.interval / 1000.0
+
     JoulescopeDev.startPowerProfilingSession(capture_s)
 
 
@@ -1229,7 +1383,8 @@ def test_PAwR_obs(JoulescopeDev,
                   TesterAdvConfig,
                   DUTScanStart,
                   DUTScanSync,
-                  TesterPAwRStart):
+                  TesterPAwRStart,
+                  PAWRConfig: PAWRConfigType):
     tester_address = get_device_addr(Tester)
 
     DUTScanStart(
@@ -1292,6 +1447,6 @@ def test_PAwR_obs(JoulescopeDev,
         adv_sid=adv_report.adv_sid,
     )
 
-    n_events = 10
-    capture_s = float(advertising_ms_from_units(n_events * TesterAdvConfig.max_interval) / 1000)
+    capture_s = BLE_EVENT_NUM * PAWRConfig.interval / 1000.0
+
     JoulescopeDev.startPowerProfilingSession(capture_s)

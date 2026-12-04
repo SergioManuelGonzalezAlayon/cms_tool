@@ -280,8 +280,11 @@ class FirmwareData:
     sisdk_name: str = ""
     sisdk_source: str = ""
     sisdk_version: str = ""
+    sisdk_artifactory_version: str = ""
+    sisdk_artifactory_build: str = ""
     sisdk_commit: str = ""
     sisdk_hash: str = ""
+    sisdk_metadata: dict[str, Any] = field(default_factory=dict)
     role_images: tuple[FirmwareRoleImage, ...] = ()
     vcom: dict[str, Any] = field(default_factory=dict)
 
@@ -336,6 +339,11 @@ class MeasurementRequest:
     debug_artifact_streaming: bool = False
     identity: MeasurementIdentity | None = None
     differential_firmware: DifferentialFirmwareData | None = None
+    samples: int = 1
+
+    def __post_init__(self) -> None:
+        if type(self.samples) is not int or self.samples < 1:
+            raise ValueError("samples must be a positive integer")
 
 
 @dataclass(slots=True)
@@ -821,8 +829,11 @@ def firmware_data_to_dict(firmware: FirmwareData) -> dict[str, Any]:
         "sisdk_name": firmware.sisdk_name,
         "sisdk_source": firmware.sisdk_source,
         "sisdk_version": firmware.sisdk_version,
+        "sisdk_artifactory_version": firmware.sisdk_artifactory_version,
+        "sisdk_artifactory_build": firmware.sisdk_artifactory_build,
         "sisdk_commit": firmware.sisdk_commit,
         "sisdk_hash": firmware.sisdk_hash,
+        "sisdk_metadata": firmware.sisdk_metadata,
     }
     if firmware.role_images:
         payload["role_images"] = [
@@ -876,8 +887,11 @@ def firmware_data_from_dict(data: dict[str, Any]) -> FirmwareData:
         sisdk_name=str(data.get("sisdk_name", "")),
         sisdk_source=str(data.get("sisdk_source", "")),
         sisdk_version=str(data.get("sisdk_version", "")),
+        sisdk_artifactory_version=str(data.get("sisdk_artifactory_version", "")),
+        sisdk_artifactory_build=str(data.get("sisdk_artifactory_build", "")),
         sisdk_commit=str(data.get("sisdk_commit", "")),
         sisdk_hash=str(data.get("sisdk_hash", "")),
+        sisdk_metadata=dict(data.get("sisdk_metadata") or {}),
         role_images=tuple(firmware_role_image_from_dict(item) for item in raw_role_images),
         vcom=dict(raw_vcom),
     )
@@ -943,6 +957,7 @@ def measurement_request_to_dict(request: MeasurementRequest) -> dict[str, Any]:
         "requested_by": request.requested_by,
         "upload_results_to_database": request.upload_results_to_database,
         "debug_artifact_streaming": request.debug_artifact_streaming,
+        "samples": request.samples,
     }
     if request.selector.custom_config_data is not None:
         payload["selector"]["custom_config_data"] = request.selector.custom_config_data
@@ -998,6 +1013,7 @@ def measurement_request_from_dict(data: dict[str, Any]) -> MeasurementRequest:
             if data.get("differential_firmware") is not None
             else None
         ),
+        samples=data.get("samples", 1),
     )
 
 

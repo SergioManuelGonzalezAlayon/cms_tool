@@ -59,6 +59,7 @@ def load_json(path: Path) -> dict:
 def cleanup_json_outputs(directory: Path, keep: set[str]) -> int:
     if not directory.exists():
         return 0
+    keep = set(keep) | {"custom.json"}
     removed = 0
     for path in directory.glob("*.json"):
         if path.name in keep:
@@ -343,7 +344,7 @@ def generate_config_matrix(config_dir: Path, *, modes: set[str]) -> dict:
                 apply_value(config, parameter, point["runtime"])
                 finalize_config(config)
                 stem = one_factor_name(parameter, point)
-                config["test"] = {"name": stem}
+                config.setdefault("test", {})["name"] = stem
                 output_path = output_dir / f"{stem}.json"
                 if write_generated_config(config, output_path):
                     one_factor_count += 1
@@ -374,7 +375,7 @@ def generate_config_matrix(config_dir: Path, *, modes: set[str]) -> dict:
                     segments.append(segment)
             finalize_config(config)
             stem = schema["generator"]["name_separator"].join(segments)
-            config["test"] = {"name": stem}
+            config.setdefault("test", {})["name"] = stem
             target_dir = partition_directory(sweep_dir, full_sweep, combination, ordered_parameters)
             target_dir.mkdir(parents=True, exist_ok=True)
             output_path = target_dir / f"{stem}.json"

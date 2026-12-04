@@ -333,9 +333,16 @@ def test_custom_job_plan_runs_the_transmitted_snapshot(tmp_path):
                 "identity": {"measurement_id": request.request_id},
                 "request": {"selector": {"config_hash": ""}},
                 "firmware": {
-                    "dut_slcp": config_data["firmware"]["dut_slcp"],
-                    "tester_slcp": config_data["firmware"]["tester_slcp"],
-                    "board": config_data["firmware"]["board"],
+                    "firmware_role": "dcdc",
+                    "dut_image": "dut-dcdc.s37",
+                    "dut_image_sha256": "dut-dcdc-sha256",
+                    "tester_image": "tester.s37",
+                    "tester_image_sha256": "tester-sha256",
+                    "dut_variants": {
+                        "dcdc": {"image": "dut-dcdc.s37", "sha256": "dut-dcdc-sha256"},
+                        "no_dcdc": {"image": "dut-no-dcdc.s37", "sha256": "dut-no-dcdc-sha256"},
+                    },
+                    "board": "brd4182a",
                 },
             }
         ),
@@ -353,5 +360,11 @@ def test_custom_job_plan_runs_the_transmitted_snapshot(tmp_path):
     assert job.config_path == snapshot_path
     assert job.cfg_arg == str(snapshot_path.resolve())
     assert job.config_hash
+    assert job.firmware_role == "dcdc"
+    assert job.dut_image == "dut-dcdc.s37"
+    assert job.dut_image_sha256 == "dut-dcdc-sha256"
+    assert job.tester_image == "tester.s37"
+    assert job.tester_image_sha256 == "tester-sha256"
+    assert job.board == "brd4182a"
     assert _requested_test_config_path(session) == snapshot_path
     assert _load_requested_test_config(session) == config_data

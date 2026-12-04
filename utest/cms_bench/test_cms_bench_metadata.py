@@ -70,6 +70,9 @@ def test_pytest_runtime_metadata_contains_measurement_identity(tmp_path, monkeyp
         dut_img=FirmwareImage(name="dut.s37", url="dut.s37", sha256="dut-hash"),
         tester_img=FirmwareImage(name="tester.s37", url="tester.s37", sha256="tester-hash"),
         xapi_file=FirmwareImage(name="sl_bt.xapi", url="sl_bt.xapi", sha256=_XAPI_SHA256),
+        sisdk_version="2026.12.0",
+        sisdk_artifactory_version="2026.12",
+        sisdk_artifactory_build="1357",
     )
     request = MeasurementRequest(
         request_id=identity.measurement_id,
@@ -99,6 +102,9 @@ def test_pytest_runtime_metadata_contains_measurement_identity(tmp_path, monkeyp
         "run_name": "Nightly Beacon Run",
         "created_at": "2026-08-18T09:30:00+00:00",
     }
+    assert metadata["firmware"]["sisdk_version"] == "2026.12.0"
+    assert metadata["firmware"]["sisdk_artifactory_version"] == "2026.12"
+    assert metadata["firmware"]["sisdk_artifactory_build"] == "1357"
     junit_dir = tmp_path / "junit"
     junit_dir.mkdir()
     junit_report = junit_dir / "0001-beacon-default.xml"
@@ -171,7 +177,7 @@ def test_setup_failure_retains_variant_status_summary_and_diagnostics(tmp_path, 
     }
 
 
-def test_pytest_runtime_materializes_named_dut_variants(tmp_path, monkeypatch):
+def test_pytest_runtime_metadata_contains_named_dut_variants(tmp_path):
     session = _session(tmp_path)
     session.manifest.dut_variants = {
         "dcdc": FirmwareImage(name="dut-dcdc.s37", url="dut-dcdc.s37"),
@@ -179,22 +185,19 @@ def test_pytest_runtime_materializes_named_dut_variants(tmp_path, monkeypatch):
     }
     for name in ("dut.s37", "dut-dcdc.s37", "dut-no-dcdc.s37", "tester.s37", "sl_bt.xapi"):
         (tmp_path / name).write_bytes(name.encode("ascii"))
-    monkeypatch.setattr(
-        cms_bench,
-        "_load_requested_test_config",
-        lambda session: {
-            "firmware": {
-                "dut_slcp": "apps/ncp_ble_dut.slcp",
-                "tester_slcp": "apps/ncp_ble_tester.slcp",
-            }
-        },
-    )
-
     prepared = cms_bench._prepare_pytest_runtime(session, BenchResources())
 
-    build_root = prepared["build_root"]
-    assert (build_root / "ncp_ble_dut_dcdc" / "cmake_gcc" / "build" / "base" / "dut-dcdc.s37").read_bytes() == b"dut-dcdc.s37"
-    assert (build_root / "ncp_ble_dut" / "cmake_gcc" / "build" / "base" / "dut-no-dcdc.s37").read_bytes() == b"dut-no-dcdc.s37"
+    metadata = json.loads(prepared["metadata_path"].read_text(encoding="utf-8"))
+    assert metadata["firmware"]["dut_variants"] == {
+        "dcdc": {
+            "image": str(tmp_path / "dut-dcdc.s37"),
+            "sha256": hashlib.sha256(b"dut-dcdc.s37").hexdigest(),
+        },
+        "no_dcdc": {
+            "image": str(tmp_path / "dut-no-dcdc.s37"),
+            "sha256": hashlib.sha256(b"dut-no-dcdc.s37").hexdigest(),
+        },
+    }
 
 
 def test_pytest_runtime_metadata_contains_requested_config_hash(tmp_path, monkeypatch):
@@ -458,6 +461,26 @@ def test_bench_runs_default_config_without_exact_config_override(tmp_path, monke
     assert "--cfg" not in captured["command"]
 
 
+def test_default_bench_preserves_database_upload_opt_in(tmp_path, monkeypatch):
+    session = _session(tmp_path)
+    session.request.upload_results_to_database = True
+    captured = {}
+
+    def fake_run_managed_process(command, **kwargs):
+        captured["command"] = command
+        return cms_bench.subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(cms_bench, "_run_managed_process", fake_run_managed_process)
+
+    cms_bench._run_test_orchestrator(
+        session,
+        tmp_path / "orchestrator_results.jsonl",
+        tmp_path / "cms_fw_metadata.json",
+    )
+
+    assert "--upload-results-to-database" in captured["command"]
+
+
 def test_bench_runs_all_features_from_the_ble_config_root(tmp_path, monkeypatch):
     session = _session(tmp_path, feature="all")
     captured = {}
@@ -615,6 +638,35 @@ def test_bench_accepts_variable_filters_that_select_jobs(tmp_path, monkeypatch):
     )
 
     cms_bench._validate_variable_filtered_campaign(session)
+
+
+def test_bench_rejects_variable_filters_when_any_selected_job_violates_filter(
+    tmp_path, monkeypatch
+):
+    import test_orchestrator
+
+    config_root = _write_variable_filter_fixture(tmp_path, config_value="fast")
+    slow_config = config_root / "full_sweep" / "partition" / "case_slow.json"
+    slow_config.write_text('{"radio":{"rate":"slow"}}\n', encoding="utf-8")
+    monkeypatch.setattr(test_orchestrator, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(test_orchestrator, "CONFIG_ROOT", tmp_path / "tests" / "configs")
+    monkeypatch.chdir(tmp_path)
+    mixed_jobs = test_orchestrator.build_jobs(
+        [config_root],
+        mode="full_sweep",
+        feature_filters={"beacon"},
+        partition_filters=set(),
+    )
+    assert len(mixed_jobs) == 2
+    monkeypatch.setattr(test_orchestrator, "build_jobs", lambda *args, **kwargs: mixed_jobs)
+    session = _session(
+        tmp_path,
+        mode="full_sweep",
+        variable_filters=(VariableFilter("rate", "fast"),),
+    )
+
+    with pytest.raises(RuntimeError, match="configs that violate the requested filters"):
+        cms_bench._validate_variable_filtered_campaign(session)
 
 
 def _option_value(command: list[str], option: str) -> str:

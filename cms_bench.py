@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import platform
-import signal
 import shutil
 import hashlib
 import re
@@ -51,6 +50,7 @@ from cms_protocol import (
     measurement_identity_to_dict,
     variable_filters_to_dicts,
 )
+from cms_system import terminate_process_group
 
 CMS_BENCH_CONFIG = "cms_bench_runtime.json"
 DEFAULT_CONSOLE_LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -60,9 +60,44 @@ DEFAULT_EXECUTION_TIMEOUT_S: float | None = None
 _EVENT_STREAM_LOCKS: dict[str, threading.RLock] = {}
 _EVENT_STREAM_CURSORS: dict[str, EventCursor] = {}
 _EVENT_STREAM_LOCKS_GUARD = threading.Lock()
-PROCESS_TERMINATE_GRACE_S = 5.0
+CANCEL_REQUEST_FILENAME = "cancel_requested"
+CANCELLATION_DRAIN_TIMEOUT_S = 300.0
 MAX_CONSOLE_EVENT_SEGMENT_BYTES = 64 * 1024
 COMMANDER_PROBE_TIMEOUT_S = 15.0
+JOULESCOPE_PROBE_TIMEOUT_S = 5.0
+JOULESCOPE_PROBE_CLEANUP_TIMEOUT_S = 1.0
+
+
+def _differential_firmware_source(firmware: Any) -> dict[str, Any]:
+    """Build planner firmware selection from CMS Client role metadata."""
+
+    variants = (firmware.version1, firmware.version2)
+    role_images_by_variant = []
+    for variant in variants:
+        roles = {item.role: item for item in variant.role_images}
+        required_roles = {"dut_dcdc", "dut_no_dcdc", "tester"}
+        missing_roles = required_roles - set(roles)
+        if missing_roles:
+            raise RuntimeError(
+                "CMS differential firmware is missing image roles: "
+                + ", ".join(sorted(missing_roles))
+            )
+        role_images_by_variant.append(roles)
+    selected_roles = role_images_by_variant[1]
+    return {
+        "firmware_role": "dcdc",
+        "board": firmware.version2.board,
+        "device": firmware.version2.device,
+        "tester_image": selected_roles["tester"].image.name,
+        "tester_image_sha256": selected_roles["tester"].image.sha256,
+        "dut_variants": {
+            mode: {
+                "image": selected_roles[role].image.name,
+                "sha256": selected_roles[role].image.sha256,
+            }
+            for mode, role in (("dcdc", "dut_dcdc"), ("no_dcdc", "dut_no_dcdc"))
+        },
+    }
 
 
 def _read_js_model() -> str:
@@ -134,6 +169,8 @@ class BenchResources:
     xapi_path: str = ""
     group_id: int | None = None
     group_name: str = ""
+    # USB reset identifier from joulescope.id (for example VID:PID).
+    joulescope_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,9 +416,12 @@ class BenchSession:
     console_relay: MeasurementEventStream | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     persistent_artifacts_dir: Path | None = None
+    cancellation_request_file: Path | None = None
     event_stream: MeasurementEventStream = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.cancellation_request_file is None:
+            self.cancellation_request_file = self.runtime_dir / CANCEL_REQUEST_FILENAME
         self.event_stream = MeasurementEventStream(
             self.measurement_id,
             self.runtime_paths,
@@ -467,10 +507,12 @@ class CMSBench:
         self.state = BenchState.OFFLINE
         self.initialized = False
         self.startup_error = ""
+        self.cleanup_error = ""
 
         self.dut_serial: str | None = None
         self.tester_serial: str | None = None
         self.js_interface: Any = None
+        self._last_joulescope_check: BenchCheckResult | None = None
 
     def initialize(self) -> None:
         """Load and validate persistent bench configuration."""
@@ -488,9 +530,9 @@ class CMSBench:
 
             self.dut_serial = self.resources.dut_probe_sn
             self.tester_serial = self.resources.tester_probe_sn
-            self.js_interface = self.resources.joulescope_serial
+            self.js_interface = self.resources.joulescope_id or self.resources.joulescope_serial
             self.initialized = True
-            self.state = BenchState.IDLE
+            self.state = BenchState.ERROR if self.cleanup_error else BenchState.IDLE
             self.startup_error = ""
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             self.initialized = False
@@ -524,6 +566,15 @@ class CMSBench:
                     name="bench_startup",
                     status=BenchCheckStatus.PASS if self.initialized else BenchCheckStatus.FAIL,
                     summary="bench initialized" if self.initialized else "bench not initialized",
+                )
+            )
+        if self.cleanup_error:
+            checks.append(
+                BenchCheckResult(
+                    name="process_cleanup",
+                    status=BenchCheckStatus.FAIL,
+                    summary="measurement process cleanup failed",
+                    detail=self.cleanup_error,
                 )
             )
 
@@ -592,12 +643,7 @@ class CMSBench:
                     resources.tester_serial_port,
                     "tester serial mapping configured",
                 ),
-                _optional_presence_check(
-                    "joulescope",
-                    resources.joulescope_serial,
-                    "Joulescope mapping configured",
-                    "Joulescope mapping is not configured",
-                ),
+                self._joulescope_health_check(resources),
                 _tool_check("commander", resources.commander_path),
                 _optional_tool_check(
                     "xapi",
@@ -629,6 +675,44 @@ class CMSBench:
             checks=checks,
             detected_identity=detected_identity,
             commander_probe=commander_probe,
+        )
+
+    def check_joulescope_communication(self) -> BenchCheckResult:
+        """Run and retain one bounded communication probe for pre-run readiness."""
+
+        if self.state in {BenchState.BUSY, BenchState.TESTING}:
+            return BenchCheckResult(
+                name="joulescope",
+                status=BenchCheckStatus.WARN,
+                summary="Joulescope communication check deferred while measurement is active",
+            )
+        resources = self.resources or BenchResources()
+        self._last_joulescope_check = _joulescope_communication_check(resources)
+        return self._last_joulescope_check
+
+    def _joulescope_health_check(self, resources: BenchResources) -> BenchCheckResult:
+        if self.state in {BenchState.BUSY, BenchState.TESTING}:
+            return BenchCheckResult(
+                name="joulescope",
+                status=BenchCheckStatus.WARN,
+                summary="Joulescope communication check deferred while measurement is active",
+            )
+        if self._last_joulescope_check is not None:
+            return self._last_joulescope_check
+        if not (
+            str(resources.joulescope_id).strip()
+            or str(resources.joulescope_serial).strip()
+        ):
+            return _optional_presence_check(
+                "joulescope",
+                resources.joulescope_id,
+                "Joulescope mapping configured",
+                "Joulescope mapping is not configured",
+            )
+        return BenchCheckResult(
+            name="joulescope",
+            status=BenchCheckStatus.WARN,
+            summary="Joulescope communication has not yet been checked",
         )
 
     def inspect(self, measurement_id: str) -> None:
@@ -771,81 +855,115 @@ class CMSBench:
 
         if request.differential_firmware is None:
             raise RuntimeError("differential plan requires differential firmware")
-        from test_orchestrator import CONFIG_ROOT, build_job_plan, build_jobs
+        if type(request.samples) is not int or request.samples < 1:
+            raise RuntimeError("differential sample count must be a positive integer")
+        from test_orchestrator import (
+            CONFIG_ROOT,
+            build_job_plan,
+            build_jobs,
+            expand_default_dut_variants,
+        )
+        firmware_source = _differential_firmware_source(request.differential_firmware)
 
         feature = request.selector.feature.strip()
         if not feature:
             raise RuntimeError("differential test feature is required")
         config = request.selector.config.strip() or "default"
-        if feature == "all" and config != "default":
-            raise RuntimeError("differential --feature all only supports the default config")
+        if request.samples > 1 and config != "default":
+            raise RuntimeError("differential sampling only supports the default config")
+        if request.selector.variable_filters:
+            raise RuntimeError("differential sampling does not support variable filters")
+        has_custom_config = (
+            request.selector.custom_config_data is not None
+            or request.selector.custom_config_set_data is not None
+        )
+        if request.samples > 1 and has_custom_config:
+            raise RuntimeError("differential sampling does not support custom configs")
+        if has_custom_config and not _is_mutable_custom_config_name(config):
+            raise RuntimeError("custom config data requires config=custom")
+        if config != "default":
+            if not _is_mutable_custom_config_name(config) or request.samples != 1:
+                raise RuntimeError("differential sampling only supports the default config")
+            if request.selector.custom_config_set_data is not None:
+                raise RuntimeError("differential custom config sets are not supported")
+            jobs = build_jobs(
+                [CONFIG_ROOT / "ble"],
+                mode="default",
+                feature_filters={feature},
+                partition_filters=set(),
+                exact_config="default",
+                firmware_source=firmware_source,
+            )
+            if len(jobs) != 1:
+                raise RuntimeError(f"CUSTOM config selected {len(jobs)} jobs; expected exactly one")
+            config_data = request.selector.custom_config_data or {}
+            firmware_role = str(
+                config_data.get("test", {}).get("dcdc_mode") or jobs[0].firmware_role
+            ).strip().lower()
+            dut_variant = firmware_source["dut_variants"].get(firmware_role)
+            if not isinstance(dut_variant, dict):
+                raise RuntimeError("CUSTOM config has no supported CMS firmware role")
+            snapshot_path = runtime_dir / "firmware" / "custom_config_snapshot.json"
+            _write_custom_config_snapshot(snapshot_path, request.selector.custom_config_data)
+            job = replace(
+                jobs[0],
+                config_path=snapshot_path,
+                cfg_arg=str(snapshot_path.resolve()),
+                mode="one_factor",
+                supply_v=config_data.get("hw", {}).get("supply_v", ""),
+                firmware_role=firmware_role,
+                dut_image=str(dut_variant["image"]),
+                dut_image_sha256=str(dut_variant["sha256"]),
+                config_hash=hashlib.sha256(snapshot_path.read_bytes()).hexdigest(),
+            )
+            if not job.firmware_role:
+                raise RuntimeError("CUSTOM config has no supported CMS firmware role")
+            plan_path = runtime_dir / "firmware" / "paired_default_plan.json"
+            plan = build_job_plan([job])
+            plan["scope"] = "feature_default"
+            plan["selector"] = {
+                "feature": feature,
+                "config": config,
+                "config_hash": request.selector.config_hash,
+            }
+            plan["custom_config_snapshot"] = {
+                "path": str(snapshot_path),
+                "sha256": hashlib.sha256(snapshot_path.read_bytes()).hexdigest(),
+            }
+            plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+            return plan_path
         feature_filters = set() if feature == "all" else {feature}
-        custom_config = _is_mutable_custom_config_name(config)
-        exact_config = "default" if custom_config else "" if config == "default" else config
         jobs = build_jobs(
             [CONFIG_ROOT / "ble"],
-            mode="all" if exact_config else "default",
+            mode="default",
             feature_filters=feature_filters,
             partition_filters=set(),
-            exact_config=exact_config,
+            firmware_source=firmware_source,
         )
         if not jobs:
             raise RuntimeError("differential selected zero jobs")
         plan_path = runtime_dir / "firmware" / "paired_default_plan.json"
-        custom_snapshot: dict[str, str] | None = None
-        if custom_config:
-            custom_data = request.selector.custom_config_data
-            if not isinstance(custom_data, dict):
-                raise RuntimeError(
-                    "CUSTOM tests require the local custom.json payload from the CMS Client"
-                )
-            validate_test_config_data(custom_data)
-            snapshot_path = plan_path.with_name("custom_config_snapshot.json")
-            snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-            snapshot_path.write_text(
-                json.dumps(custom_data, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            snapshot_hash = _sha256_file(snapshot_path)
-            firmware_data = custom_data.get("firmware", {})
-            jobs = [
-                replace(
-                    job,
-                    config_path=snapshot_path,
-                    cfg_arg=str(snapshot_path),
-                    config_hash=snapshot_hash,
-                    mode="one_factor",
-                    dut_slcp=str(firmware_data.get("dut_slcp") or job.dut_slcp),
-                    tester_slcp=str(firmware_data.get("tester_slcp") or job.tester_slcp),
-                    board=str(firmware_data.get("board") or job.board),
-                    supply_v=custom_data.get("hw", {}).get("supply_v", ""),
-                )
-                for job in jobs
-            ]
-            custom_snapshot = {
-                "path": str(snapshot_path),
-                "sha256": snapshot_hash,
-            }
+        jobs = expand_default_dut_variants(
+            jobs,
+            firmware_variants=firmware_source["dut_variants"],
+        )
+        jobs = [
+            replace(job, sample_index=sample_index)
+            for job in jobs
+            for sample_index in range(1, request.samples + 1)
+        ]
         plan = build_job_plan(jobs)
-        for job_record in plan["jobs"]:
-            dut_project = Path(str(job_record["dut_slcp"])).stem
-            job_record["firmware_role"] = (
-                "dcdc" if dut_project == "ncp_ble_dut_dcdc" else "no_dcdc"
-            )
         plan["scope"] = (
             "all_default_features"
             if feature == "all"
             else "feature_default"
-            if config == "default"
-            else "feature_exact_config"
         )
+        plan["samples"] = request.samples
         plan["selector"] = {
             "feature": feature,
             "config": config,
             "config_hash": request.selector.config_hash,
         }
-        if custom_snapshot is not None:
-            plan["custom_config_snapshot"] = custom_snapshot
         plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
         return plan_path
 
@@ -904,13 +1022,13 @@ class CMSBench:
         if differential is None:
             raise RuntimeError("differential variant activation requires version1 and version2 firmware")
         firmware = getattr(differential, variant)
-        role_images = {item.project_name: item for item in firmware.role_images}
-        required_projects = {"ncp_ble_dut_dcdc", "ncp_ble_dut", "ncp_ble_tester"}
-        missing_projects = required_projects - set(role_images)
-        if missing_projects:
+        role_images = {item.role: item for item in firmware.role_images}
+        required_roles = {"dut_dcdc", "dut_no_dcdc", "tester"}
+        missing_roles = required_roles - set(role_images)
+        if missing_roles:
             raise RuntimeError(
-                "differential firmware is missing required roles: "
-                + ", ".join(sorted(missing_projects))
+                "differential firmware is missing required image roles: "
+                + ", ".join(sorted(missing_roles))
             )
 
         result_root = campaign.result_root(variant)
@@ -945,11 +1063,11 @@ class CMSBench:
 
         active_firmware = replace(
             firmware,
-            dut_img=role_images["ncp_ble_dut"].image,
-            tester_img=role_images["ncp_ble_tester"].image,
+            dut_img=role_images["dut_no_dcdc"].image,
+            tester_img=role_images["tester"].image,
             dut_variants={
-                "dcdc": role_images["ncp_ble_dut_dcdc"].image,
-                "no_dcdc": role_images["ncp_ble_dut"].image,
+                "dcdc": role_images["dut_dcdc"].image,
+                "no_dcdc": role_images["dut_no_dcdc"].image,
             },
         )
         active_request = replace(request, firmware=active_firmware)
@@ -962,6 +1080,9 @@ class CMSBench:
             variant=variant,
             job_plan_path=campaign.staged_runtime_dir / "firmware" / "paired_default_plan.json",
             cancel_event=cancel_event,
+            cancellation_request_file=(
+                campaign.execution_runtime_dir / CANCEL_REQUEST_FILENAME
+            ),
         )
 
     def record_differential_job(
@@ -988,7 +1109,8 @@ class CMSBench:
             line = (
                 "CMS differential firmware selected: "
                 f"version={session.variant} role={role_image.role} "
-                f"project={role_image.project_name} image={active_image} "
+                f"project={role_image.project_name} "
+                f"image={active_image} "
                 f"sha256={observed_sha256} expected_sha256={role_image.image.sha256}"
             )
             session.event_stream.append_console("stdout", line + "\n")
@@ -1035,6 +1157,8 @@ class CMSBench:
             "name": firmware.sisdk_name,
             "source": firmware.sisdk_source,
             "version": firmware.sisdk_version,
+            "artifactory_version": firmware.sisdk_artifactory_version,
+            "artifactory_build": firmware.sisdk_artifactory_build,
             "commit": firmware.sisdk_commit,
             "hash": firmware.sisdk_hash,
             "xapi_sha256": firmware.xapi_file_hash,
@@ -1060,7 +1184,7 @@ class CMSBench:
         *,
         active_root: Path | None = None,
     ) -> MeasurementResult:
-        """Run the requested measurement flow and return structured results."""
+        """Run the measurement; CMSD releases the bench after process cleanup."""
         started_at = datetime.utcnow()
         self.state = BenchState.TESTING
         phase = "validation"
@@ -1140,8 +1264,6 @@ class CMSBench:
             except OSError as artifact_exc:
                 result.message = f"{result.message}; failed to collect diagnostics: {artifact_exc}"
                 return result
-        finally:
-            self.state = BenchState.IDLE
 
     def collect_artifacts(
         self,
@@ -1201,6 +1323,8 @@ class CMSBench:
         if js is not None:
             resources.joulescope_serial = str(js)
             self.js_interface = js
+        else:
+            self.js_interface = resources.joulescope_id or resources.joulescope_serial
         self.resources = resources
         self.identity = BenchIdentity(
             bench_id=platform.node(),
@@ -1275,9 +1399,8 @@ def load_bench_runtime_config(path: str | Path = CMS_BENCH_CONFIG) -> tuple[Benc
         tester_probe_sn=str(tester.get("probe_sn", "")),
         dut_serial_port=str(dut.get("serial_port", "")),
         tester_serial_port=str(tester.get("serial_port", "")),
-        joulescope_serial=str(
-            joulescope.get("serial_number", joulescope.get("serial_port", joulescope.get("id", "")))
-        ),
+        joulescope_serial=str(joulescope.get("serial_number", joulescope.get("serial_port", ""))),
+        joulescope_id=str(joulescope.get("id", "")),
         joulescope_model=str(joulescope.get("model", "")).strip().lower(),
         joulescope_wake_gpio=_optional_int(joulescope.get("wake_gpio")),
         board=identity.board,
@@ -1304,9 +1427,8 @@ def resolve_cms_resources_from_dev_config(dev_config: dict[str, Any]) -> BenchRe
         tester_probe_sn=str(dev_config.get("tester", {}).get("probe_sn", "")),
         dut_serial_port=str(dev_config.get("dut", {}).get("serial_port", "")),
         tester_serial_port=str(dev_config.get("tester", {}).get("serial_port", "")),
-        joulescope_serial=str(
-            joulescope.get("serial_number", joulescope.get("serial_port", joulescope.get("id", "")))
-        ),
+        joulescope_serial=str(joulescope.get("serial_number", joulescope.get("serial_port", ""))),
+        joulescope_id=str(joulescope.get("id", "")),
         joulescope_model=str(joulescope.get("model", "")).strip().lower(),
         joulescope_wake_gpio=_optional_int(joulescope.get("wake_gpio")),
         board=str(firmware.get("board", "")),
@@ -1376,7 +1498,6 @@ def _prepare_pytest_runtime(
     """Prepare one run; active firmware/build data may live apart from evidence."""
 
     active_root = active_root or session.runtime_dir
-    build_root = active_root / "fw_build"
     if (
         _is_mutable_custom_config_name(session.request.selector.config)
         and session.job_plan_path is None
@@ -1385,46 +1506,45 @@ def _prepare_pytest_runtime(
             session.runtime_dir / "custom_config_snapshot.json",
             session.request.selector.custom_config_data,
         )
-    config_data = _campaign_firmware_config(session)
     selected_config = (
         _write_selected_config_evidence(session)
         if session.request.selector.feature != "all"
         else {}
     )
-    firmware = config_data.get("firmware", {})
-    tester_project = build_root / Path(str(firmware.get("tester_slcp", session.manifest.tester_img.name))).stem
-    dut_copied_images: dict[str, Path] = {}
-    if session.manifest.dut_variants:
-        dut_projects = {
-            "dcdc": build_root / "ncp_ble_dut_dcdc",
-            "no_dcdc": build_root / "ncp_ble_dut",
+    dut_image = active_root / session.manifest.dut_img.name
+    tester_image = active_root / session.manifest.tester_img.name
+    dut_variant_images = dict(session.manifest.dut_variants)
+    if not dut_variant_images:
+        role_names = {"dut_dcdc": "dcdc", "dut_no_dcdc": "no_dcdc"}
+        dut_variant_images = {
+            role_names[item.role]: item.image
+            for item in session.manifest.role_images
+            if item.role in role_names
         }
-        missing_variants = set(dut_projects) - set(session.manifest.dut_variants)
-        if missing_variants:
-            raise RuntimeError(
-                "staged firmware is missing DUT variants: "
-                + ", ".join(sorted(missing_variants))
-            )
-        for name, project in dut_projects.items():
-            image = session.manifest.dut_variants[name]
-            dut_copied_images[name] = _copy_image_to_project(
-                active_root / image.name,
-                project,
-            )
-    else:
-        dut_project = build_root / Path(
-            str(firmware.get("dut_slcp", session.manifest.dut_img.name))
-        ).stem
-        dut_copied_images["default"] = _copy_image_to_project(
-            active_root / session.manifest.dut_img.name,
-            dut_project,
-        )
-    tester_copied_image = _copy_image_to_project(
-        active_root / session.manifest.tester_img.name,
-        tester_project,
-    )
-    bootloader_copied_image = _copy_bootloader_image(session, build_root, active_root)
+    dut_variants = {
+        mode: {
+            "image": str(active_root / image.name),
+            "sha256": image.sha256 or _sha256_file(active_root / image.name),
+        }
+        for mode, image in dut_variant_images.items()
+    }
+    bootloader_image = _copy_bootloader_image(session, active_root)
     xapi_path = _verified_xapi_path(session, active_root)
+    dut_sha256 = (
+        session.manifest.dut_img.sha256
+        or session.manifest.dut_img_hash
+        or _sha256_file(dut_image)
+    )
+    tester_sha256 = (
+        session.manifest.tester_img.sha256
+        or session.manifest.tester_img_hash
+        or _sha256_file(tester_image)
+    )
+    firmware_role = (
+        "dcdc" if "dcdc" in dut_variant_images
+        else "no_dcdc" if "no_dcdc" in dut_variant_images
+        else ""
+    )
 
     metadata = {
         "identity": (
@@ -1449,7 +1569,6 @@ def _prepare_pytest_runtime(
         },
         "firmware": {
             "cms_bench_id": cms_bench_id,
-            "build_root": str(build_root),
             "provision_state_root": str(Path("artifacts") / "cmsd" / "provision_state"),
             "board": resources.board,
             "brev": resources.board_rev,
@@ -1462,39 +1581,25 @@ def _prepare_pytest_runtime(
             "sisdk_name": session.manifest.sisdk_name,
             "sisdk_source": session.manifest.sisdk_source,
             "sisdk_version": session.manifest.sisdk_version,
+            "sisdk_artifactory_version": session.manifest.sisdk_artifactory_version,
+            "sisdk_artifactory_build": session.manifest.sisdk_artifactory_build,
             "sisdk_commit": session.manifest.sisdk_commit,
             "sisdk_hash": session.manifest.sisdk_hash,
+            "sisdk_metadata": session.manifest.sisdk_metadata,
             "xapi_file_hash": session.manifest.xapi_file_hash,
             "variant": session.variant,
-            "dut_image": str(active_root / session.manifest.dut_img.name),
-            "tester_image": str(active_root / session.manifest.tester_img.name),
-            "dut_image_sha256": session.manifest.dut_img.sha256
-            or session.manifest.dut_img_hash
-            or _sha256_file(
-                dut_copied_images["dcdc"]
-                if "dcdc" in dut_copied_images
-                else dut_copied_images["default"]
-            ),
-            "tester_image_sha256": session.manifest.tester_img.sha256
-            or session.manifest.tester_img_hash
-            or _sha256_file(tester_copied_image),
-            "dut_variants": {
-                name: {
-                    "image": str(image),
-                    "sha256": session.manifest.dut_variants[name].sha256
-                    or _sha256_file(image),
-                }
-                for name, image in dut_copied_images.items()
-                if name in session.manifest.dut_variants
-            },
-            "dut_slcp": str(firmware.get("dut_slcp", "")),
-            "tester_slcp": str(firmware.get("tester_slcp", "")),
-            "bootloader_image": str(bootloader_copied_image) if bootloader_copied_image is not None else "",
+            "firmware_role": firmware_role,
+            "dut_image": str(dut_image),
+            "dut_image_sha256": dut_sha256,
+            "tester_image": str(tester_image),
+            "tester_image_sha256": tester_sha256,
+            "dut_variants": dut_variants,
+            "bootloader_image": str(bootloader_image) if bootloader_image is not None else "",
             "bootloader_image_sha256": (
                 session.manifest.bootloader_img.sha256
                 or session.manifest.bootloader_img_hash
-                or _sha256_file(bootloader_copied_image)
-            ) if session.manifest.bootloader_img is not None and bootloader_copied_image is not None else "",
+                or _sha256_file(bootloader_image)
+            ) if session.manifest.bootloader_img is not None and bootloader_image is not None else "",
         },
         "dut": {
             "serial_port": resources.dut_serial_port,
@@ -1522,7 +1627,6 @@ def _prepare_pytest_runtime(
             session.runtime_dir / "orchestrator_results.jsonl",
         )
     prepared = {
-        "build_root": build_root,
         "results_log": session.runtime_dir / "orchestrator_results.jsonl",
         "metadata_path": metadata_path,
         "artifact_since": time.time(),
@@ -1531,43 +1635,6 @@ def _prepare_pytest_runtime(
         prepared["selected_config_path"] = selected_config["snapshot_path"]
         prepared["selected_config_metadata_path"] = selected_config["metadata_path"]
     return prepared
-
-
-def _campaign_firmware_config(session: BenchSession) -> dict[str, Any]:
-    """Return firmware metadata shared by the selected one- or all-feature campaign."""
-
-    if session.request.selector.feature != "all":
-        return _load_requested_test_config(session)
-
-    config_root = Path("tests") / "configs" / session.request.selector.mode
-    config_paths = sorted(config_root.glob("*/default.json"))
-    if not config_paths:
-        raise RuntimeError(f"no feature default configs exist beneath {config_root}")
-    configs = []
-    for config_path in config_paths:
-        try:
-            config_data = json.loads(config_path.read_text(encoding="utf-8-sig"))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"test config is not valid JSON: {config_path}") from exc
-        if not isinstance(config_data, dict):
-            raise RuntimeError(f"test config must be a JSON object: {config_path}")
-        firmware = config_data.get("firmware", {})
-        if not isinstance(firmware, dict):
-            raise RuntimeError(f"test config firmware section must be an object: {config_path}")
-        configs.append((config_path, config_data))
-
-    firmware_projects = {
-        (
-            str(config_data["firmware"].get("dut_slcp", "")),
-            str(config_data["firmware"].get("tester_slcp", "")),
-        )
-        for _, config_data in configs
-    }
-    if len(firmware_projects) != 1:
-        raise RuntimeError(
-            "all-feature campaigns require identical DUT and tester firmware projects"
-        )
-    return configs[0][1]
 
 
 def _write_custom_config_snapshot(path: Path, config_data: Any) -> Path:
@@ -1587,7 +1654,11 @@ def _write_custom_config_job_plan(
     metadata_path: Path,
     results_log: Path,
 ) -> Path:
-    from test_orchestrator import CONFIG_ROOT, build_job_plan, build_jobs
+    from test_orchestrator import (
+        CONFIG_ROOT,
+        build_job_plan,
+        build_jobs,
+    )
 
     feature = session.request.selector.feature
     jobs = build_jobs(
@@ -1656,24 +1727,16 @@ def _verified_xapi_path(session: BenchSession, active_root: Path | None = None) 
     return cached_path
 
 
-def _copy_image_to_project(source: Path, project_dir: Path) -> Path:
-    if not source.exists():
-        raise RuntimeError(f"staged firmware image is missing: {source}")
-    destination = project_dir / "cmake_gcc" / "build" / "base" / source.name
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
-    return destination
-
-
 def _copy_bootloader_image(
     session: BenchSession,
-    build_root: Path,
     active_root: Path | None = None,
 ) -> Path | None:
     if session.manifest.bootloader_img is None:
         return None
     source = (active_root or session.runtime_dir) / session.manifest.bootloader_img.name
-    return _copy_image_to_project(source, build_root / "bootloader-uart-bgapi")
+    if not source.is_file():
+        raise RuntimeError(f"staged bootloader image is missing: {source}")
+    return source
 
 
 def _run_managed_process(
@@ -1692,6 +1755,7 @@ def _run_managed_process(
     log_max_bytes: int = DEFAULT_CONSOLE_LOG_MAX_BYTES,
     timeout_s: float | None = DEFAULT_EXECUTION_TIMEOUT_S,
     cancel_event: threading.Event | None = None,
+    cancel_request_file: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a child while keeping RAM logs authoritative and mirroring debug logs."""
 
@@ -1726,7 +1790,7 @@ def _run_managed_process(
         errors="replace",
         bufsize=1,
         env=child_environment,
-        start_new_session=platform.system() == "Linux",
+        start_new_session=True,
     )
     if process.stdout is None or process.stderr is None:
         raise RuntimeError("managed child process did not expose stdout and stderr pipes")
@@ -1735,12 +1799,14 @@ def _run_managed_process(
         event_stream.append_lifecycle(
             "process_started",
             pid=process.pid,
+            process_group_id=process.pid,
             command=command,
         )
         event_stream.replace_status(
             {
                 "state": "running",
                 "pid": process.pid,
+                "process_group_id": process.pid,
                 "command": command,
             }
         )
@@ -1798,31 +1864,88 @@ def _run_managed_process(
 
     timed_out = False
     cancelled = False
+    cancellation_drain_timed_out = False
+    cancellation_deadline: float | None = None
     deadline = time.monotonic() + timeout_s if timeout_s is not None else None
     while True:
-        if cancel_event is not None and cancel_event.is_set():
+        if cancel_event is not None and cancel_event.is_set() and not cancelled:
             cancelled = True
+            graceful_cancellation = cancel_request_file is not None
+            if graceful_cancellation:
+                try:
+                    cancel_request_file.parent.mkdir(parents=True, exist_ok=True)
+                    cancel_request_file.touch(exist_ok=True)
+                except OSError as exc:
+                    graceful_cancellation = False
+                    if event_stream is not None:
+                        event_stream.append_lifecycle(
+                            "process_cancellation_signal_failed",
+                            pid=process.pid,
+                            error=str(exc),
+                        )
+
             if event_stream is not None:
                 event_stream.append_lifecycle(
                     "process_cancellation_requested",
                     pid=process.pid,
+                    graceful=graceful_cancellation,
+                    drain_timeout_s=(
+                        CANCELLATION_DRAIN_TIMEOUT_S if graceful_cancellation else 0.0
+                    ),
                 )
                 event_stream.replace_status(
                     {
                         "state": "process_cancellation_requested",
                         "pid": process.pid,
+                        "graceful": graceful_cancellation,
+                        "drain_timeout_s": (
+                            CANCELLATION_DRAIN_TIMEOUT_S
+                            if graceful_cancellation
+                            else 0.0
+                        ),
                     }
                 )
-            _terminate_process_tree(process)
-            returncode = process.returncode if process.returncode is not None else -1
-            break
+            if graceful_cancellation:
+                cancellation_deadline = (
+                    time.monotonic() + CANCELLATION_DRAIN_TIMEOUT_S
+                )
+            else:
+                terminate_process_group(process)
+                returncode = process.returncode if process.returncode is not None else -1
+                break
+
+        if cancellation_deadline is not None:
+            cancellation_remaining_s = cancellation_deadline - time.monotonic()
+            if cancellation_remaining_s <= 0:
+                cancellation_drain_timed_out = True
+                if event_stream is not None:
+                    event_stream.append_lifecycle(
+                        "process_cancellation_drain_timed_out",
+                        pid=process.pid,
+                        timeout_s=CANCELLATION_DRAIN_TIMEOUT_S,
+                    )
+                    event_stream.replace_status(
+                        {
+                            "state": "process_cancellation_drain_timed_out",
+                            "pid": process.pid,
+                            "timeout_s": CANCELLATION_DRAIN_TIMEOUT_S,
+                        }
+                    )
+                terminate_process_group(process)
+                returncode = process.returncode if process.returncode is not None else -1
+                break
+        else:
+            cancellation_remaining_s = None
 
         remaining_s = None if deadline is None else deadline - time.monotonic()
         if remaining_s is not None and remaining_s <= 0:
             timed_out = True
             break
         try:
-            returncode = process.wait(timeout=0.1 if remaining_s is None else min(0.1, remaining_s))
+            wait_timeout_s = 0.1 if remaining_s is None else min(0.1, remaining_s)
+            if cancellation_remaining_s is not None:
+                wait_timeout_s = min(wait_timeout_s, cancellation_remaining_s)
+            returncode = process.wait(timeout=wait_timeout_s)
             break
         except subprocess.TimeoutExpired:
             continue
@@ -1841,7 +1964,7 @@ def _run_managed_process(
                     "timeout_s": timeout_s,
                 }
             )
-        _terminate_process_tree(process)
+        terminate_process_group(process)
         returncode = process.returncode if process.returncode is not None else -1
     stdout_thread.join()
     stderr_thread.join()
@@ -1853,12 +1976,14 @@ def _run_managed_process(
             "process_cancelled",
             returncode=returncode,
             output_error=bool(drain_errors),
+            drain_timed_out=cancellation_drain_timed_out,
         )
         event_stream.replace_status(
             {
                 "state": "process_cancelled",
                 "returncode": returncode,
                 "output_error": bool(drain_errors),
+                "drain_timed_out": cancellation_drain_timed_out,
             }
         )
     elif event_stream is not None and not timed_out:
@@ -1886,36 +2011,6 @@ def _run_managed_process(
         stdout=stdout_path.read_text(encoding="utf-8"),
         stderr=stderr_path.read_text(encoding="utf-8"),
     )
-
-
-def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
-    """Stop a managed child and its Linux process group within a fixed grace period."""
-
-    linux_process_group = platform.system() == "Linux"
-    try:
-        if linux_process_group:
-            os.killpg(process.pid, signal.SIGTERM)
-        else:
-            process.terminate()
-    except ProcessLookupError:
-        process.wait()
-        return
-
-    try:
-        process.wait(timeout=PROCESS_TERMINATE_GRACE_S)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-
-    try:
-        if linux_process_group:
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
-    except ProcessLookupError:
-        process.wait()
-        return
-    process.wait()
 
 
 def _drain_process_stream(
@@ -2024,6 +2119,10 @@ def _run_test_orchestrator(
         "--log-file-mode",
         "w",
     ]
+    if session.cancellation_request_file is not None:
+        cmd.extend(
+            ["--cancel-request-file", str(session.cancellation_request_file)]
+        )
     if feature != "all":
         cmd.extend(["--feature", feature])
     if session.request.selector.config != "default":
@@ -2072,6 +2171,7 @@ def _run_test_orchestrator(
         log_max_bytes=session.max_console_log_bytes,
         timeout_s=session.execution_timeout_s,
         cancel_event=session.cancel_event,
+        cancel_request_file=session.cancellation_request_file,
     )
 
 
@@ -2087,7 +2187,12 @@ def _validate_variable_filtered_campaign(session: BenchSession) -> None:
     config_dir = Path("tests") / "configs" / session.request.selector.mode / feature
     orchestrator_mode = _orchestrator_mode(session)
     try:
-        from test_orchestrator import build_jobs, validate_variable_filters_for_targets
+        from test_orchestrator import (
+            build_jobs,
+            config_matches_variable_filters,
+            load_json,
+            validate_variable_filters_for_targets,
+        )
 
         validate_variable_filters_for_targets(
             [config_dir],
@@ -2110,6 +2215,25 @@ def _validate_variable_filtered_campaign(session: BenchSession) -> None:
         )
         raise RuntimeError(
             f"variable filters selected zero configs before execution: {filters_text}"
+        )
+    mismatched_configs = [
+        job.cfg_arg
+        for job in jobs
+        if not config_matches_variable_filters(
+            config_dir / "parameters.json",
+            load_json(job.config_path),
+            variable_filters,
+        )
+    ]
+    if mismatched_configs:
+        filters_text = ", ".join(
+            f"{variable_filter.name}={variable_filter.value}"
+            for variable_filter in variable_filters
+        )
+        examples = ", ".join(mismatched_configs[:5])
+        raise RuntimeError(
+            f"variable filters selected {len(mismatched_configs)} configs that violate "
+            f"the requested filters ({filters_text}); examples: {examples}"
         )
 
 
@@ -2677,6 +2801,136 @@ def _optional_presence_check(
     if str(value).strip():
         return BenchCheckResult(name=name, status=BenchCheckStatus.PASS, summary=ok_summary)
     return BenchCheckResult(name=name, status=BenchCheckStatus.WARN, summary=missing_summary)
+
+
+def _joulescope_communication_check(resources: BenchResources) -> BenchCheckResult:
+    """Check the configured USB ID and probe communication when a serial is mapped."""
+
+    serial = str(resources.joulescope_serial).strip()
+    usb_id = str(resources.joulescope_id).strip()
+    if not serial and not usb_id:
+        return _optional_presence_check(
+            "joulescope",
+            "",
+            "Joulescope mapping configured",
+            "Joulescope mapping is not configured",
+        )
+
+    model = str(resources.joulescope_model).strip().lower()
+    if model not in {"js220", "js320"}:
+        return BenchCheckResult(
+            name="joulescope",
+            status=BenchCheckStatus.FAIL,
+            summary="Joulescope model is not configured for communication check",
+            detail=f"configured model={model or '<empty>'}",
+        )
+
+    driver = None
+    opened_path: str | None = None
+    firmware_version: Any = None
+    error = ""
+    cleanup_errors: list[str] = []
+    deadline = time.monotonic() + JOULESCOPE_PROBE_TIMEOUT_S
+
+    def remaining_timeout() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Joulescope communication probe timed out after "
+                f"{JOULESCOPE_PROBE_TIMEOUT_S:g} seconds"
+            )
+        return remaining
+
+    try:
+        if usb_id:
+            lsusb_result = subprocess.run(
+                ["lsusb", "-d", usb_id],
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=remaining_timeout(),
+            )
+            lsusb_output = lsusb_result.stdout or ""
+            id_listed = any(
+                re.search(rf"\bID\s+{re.escape(usb_id)}\b", line, re.IGNORECASE)
+                for line in lsusb_output.splitlines()
+            )
+            if lsusb_result.returncode != 0 or not id_listed:
+                detail = "\n".join(
+                    part
+                    for part in (lsusb_result.stdout, lsusb_result.stderr)
+                    if part
+                ).strip()
+                raise RuntimeError(
+                    f"configured Joulescope USB device {usb_id!r} is not listed by lsusb"
+                    + (f": {detail}" if detail else "")
+                )
+            if not serial:
+                return BenchCheckResult(
+                    name="joulescope",
+                    status=BenchCheckStatus.PASS,
+                    summary=f"{model.upper()} USB device detected by lsusb",
+                    detail=lsusb_output.strip(),
+                )
+
+        driver = Driver()
+        device_paths = driver.device_paths(timeout=remaining_timeout())
+        matching_paths = [
+            path
+            for path in device_paths
+            if f"/{model}/" in path.lower()
+            and path.lower().endswith("/" + serial.lower())
+        ]
+        if len(matching_paths) != 1:
+            raise RuntimeError(
+                f"configured Joulescope serial {serial!r} matched "
+                f"{len(matching_paths)} connected devices"
+            )
+
+        opened_path = matching_paths[0]
+        driver.open(
+            opened_path,
+            mode="restore",
+            timeout=remaining_timeout(),
+        )
+        firmware_version = driver.query(
+            f"{opened_path}/c/fw/version",
+            timeout=remaining_timeout(),
+        )
+        if firmware_version is None:
+            raise RuntimeError("Joulescope firmware version query returned no value")
+    except Exception as exc:
+        error = str(exc) or type(exc).__name__
+    finally:
+        if driver is not None:
+            if opened_path is not None:
+                try:
+                    driver.close(
+                        opened_path,
+                        timeout=JOULESCOPE_PROBE_CLEANUP_TIMEOUT_S,
+                    )
+                except Exception as exc:
+                    cleanup_errors.append(f"device close failed: {exc}")
+            try:
+                driver.finalize(timeout=JOULESCOPE_PROBE_CLEANUP_TIMEOUT_S)
+            except Exception as exc:
+                cleanup_errors.append(f"driver finalize failed: {exc}")
+
+    details = [part for part in (error, "; ".join(cleanup_errors)) if part]
+    if details:
+        return BenchCheckResult(
+            name="joulescope",
+            status=BenchCheckStatus.FAIL,
+            summary="Joulescope communication check failed",
+            detail="; ".join(details),
+        )
+
+    return BenchCheckResult(
+        name="joulescope",
+        status=BenchCheckStatus.PASS,
+        summary=f"{model.upper()} communication verified",
+        detail=f"firmware_version={firmware_version}",
+    )
 
 
 def _tool_check(name: str, value: str) -> BenchCheckResult:

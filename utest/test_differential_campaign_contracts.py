@@ -68,7 +68,9 @@ def test_paired_plan_metadata_and_records_are_variant_isolated(tmp_path: Path) -
     assert plan["jobs"]
     assert plan["record_type"] == "job_plan"
     assert plan["total_jobs"] == len(plan["jobs"])
-    assert {"nodeid", "dut_slcp", "tester_slcp", "firmware_role"} <= set(plan["jobs"][0])
+    assert {"nodeid", "firmware_role", "dut_image", "dut_image_sha256"} <= set(plan["jobs"][0])
+    assert "dut_slcp" not in plan["jobs"][0]
+    assert "tester_slcp" not in plan["jobs"][0]
     assert version1_metadata.parent != version2_metadata.parent
     assert json.loads(version1_metadata.read_text(encoding="utf-8"))["variant"] == "version1"
     assert json.loads(version2_metadata.read_text(encoding="utf-8"))["variant"] == "version2"
@@ -97,19 +99,17 @@ def test_differential_custom_config_is_frozen_for_both_firmware_passes(tmp_path:
     request.selector.feature = "beacon"
     request.selector.config = "custom"
     request.selector.custom_config_data = json.loads(
-        '{"firmware":{"dut_slcp":"apps/ncp_ble_dut.slcp",'
-        '"tester_slcp":"apps/ncp_ble_tester.slcp"},"hw":{"supply_v":3.0}}'
+        '{"test":{"name":"default","dcdc_mode":"no_dcdc"},"hw":{"supply_v":3.3}}'
     )
     config_dir = tmp_path / "tests" / "configs" / "ble" / "beacon"
     config_dir.mkdir(parents=True)
     (config_dir / "parameters.json").write_text("{}\n", encoding="utf-8")
     (config_dir / "default.json").write_text(
-        '{"firmware":{"dut_slcp":"apps/ncp_ble_dut_dcdc.slcp",'
-        '"tester_slcp":"apps/ncp_ble_tester.slcp"},"hw":{"supply_v":3.0}}\n',
+        '{"test":{"name":"default"},"hw":{"supply_v":3.3}}\n',
         encoding="utf-8",
     )
     source_config = config_dir / "custom.json"
-    source_config.write_text('{"firmware":{"dut_slcp":"bench-copy.slcp"}}\n', encoding="utf-8")
+    source_config.write_text('{"test":{"name":"default"}}\n', encoding="utf-8")
     runtime = tmp_path / "runtime"
     (runtime / "firmware").mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
@@ -120,7 +120,7 @@ def test_differential_custom_config_is_frozen_for_both_firmware_passes(tmp_path:
     plan_path = CMSBench().build_differential_plan(request, runtime)
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     snapshot_path = runtime / "firmware" / "custom_config_snapshot.json"
-    source_config.write_text('{"firmware":{"dut_slcp":"changed.slcp"}}\n', encoding="utf-8")
+    source_config.write_text('{"test":{"name":"changed"}}\n', encoding="utf-8")
     jobs = test_orchestrator.load_job_plan(plan_path)
 
     assert json.loads(snapshot_path.read_text(encoding="utf-8")) == request.selector.custom_config_data
@@ -131,7 +131,8 @@ def test_differential_custom_config_is_frozen_for_both_firmware_passes(tmp_path:
     assert jobs[0].config_path == snapshot_path
     assert jobs[0].cfg_arg == str(snapshot_path)
     assert jobs[0].config_hash == hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
-    assert jobs[0].dut_slcp == "apps/ncp_ble_dut.slcp"
+    assert jobs[0].firmware_role == "no_dcdc"
+    assert jobs[0].dut_image.endswith("version2-dut-no-dcdc.s37")
     assert plan["jobs"][0]["firmware_role"] == "no_dcdc"
 
 

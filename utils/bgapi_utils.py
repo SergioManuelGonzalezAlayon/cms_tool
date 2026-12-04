@@ -4,7 +4,7 @@ import os
 import secrets
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
-from time import sleep
+from time import monotonic, sleep
 
 from bgapi.bglib import BGLib
 from bgapi.serialconnector import SerialConnector
@@ -47,7 +47,7 @@ class BGAPIEventTimeoutError(RuntimeError):
         self.seen_events = seen_events or []
 
         message = (
-            f"BGAPI event '{event_class}.{event_name}' not received.\n"
+            f"Matching BGAPI event '{event_class}.{event_name}' not found.\n"
             f"Waited max_time={max_time}s (poll timeout={event_timeout}s).\n"
             f"Seen events during wait: {self._format_seen()}"
         )
@@ -56,10 +56,26 @@ class BGAPIEventTimeoutError(RuntimeError):
     def _format_seen(self):
         if not self.seen_events:
             return "None"
-        return ", ".join(
-            f"{evt._class_name}.{evt._msg_name}"
-            for evt in self.seen_events
-        )
+        seen = []
+        for evt in self.seen_events:
+            event_name = f"{evt._class_name}.{evt._msg_name}"
+            if evt._class_name == "connection" and evt._msg_name == "phy_status":
+                event_name += (
+                    f"(connection={getattr(evt, 'connection', None)}, "
+                    f"phy={getattr(evt, 'phy', None)})"
+                )
+            elif evt._class_name == "connection" and evt._msg_name == "remote_used_features":
+                features = getattr(evt, "features", None)
+                if isinstance(features, (bytes, bytearray, memoryview)):
+                    features = bytes(features).hex()
+                else:
+                    features = repr(features)
+                event_name += (
+                    f"(connection={getattr(evt, 'connection', None)}, "
+                    f"features={features})"
+                )
+            seen.append(event_name)
+        return ", ".join(seen)
 
 
 class RetryableDeviceStartupError(RuntimeError):
@@ -184,6 +200,10 @@ def pawr_interval_units_from_ms(milliseconds) -> int:
     return units
 
 
+def pawr_interval_ms_from_units(units: int) -> Decimal:
+    return ms_from_bgapi_units(units, PAWR_INTERVAL_UNIT_MS)
+
+
 def start_pawr_advertising(dev, advertising_set: int, config: PAWRConfig, *, flags=0):
     """Start PAwR using its configured periodic interval and BGAPI units."""
     interval = pawr_interval_units_from_ms(config.interval)
@@ -206,6 +226,10 @@ def connection_ms_from_units(units: int) -> Decimal:
 
 def advertising_duration_units_from_ms(milliseconds: int | float | Decimal) -> int:
     return int((_decimal_ms(milliseconds) / ADV_DURATION_UNIT_MS).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def advertising_duration_ms_from_units(units: int) -> Decimal:
+    return ms_from_bgapi_units(units, ADV_DURATION_UNIT_MS)
 
 
 def advertising_tx_power_from_dbm(value: int | float | Decimal) -> int:
@@ -444,16 +468,29 @@ def bgapi_check_event(dev,
     :event_class: BGAPI Class ID as a string
     :event_name: BGAPI Event ID as a string
     :condition: Condition to find the event
-    :eventTimeout: BGAPI Event timeout until other event is popped from the dev queue
-    :maxTime: Maximum time to wait for that BGAPI Event on the dev queue
+    :eventTimeout: Maximum time to wait for one event from the dev queue
+    :maxTime: Maximum total time to wait for the matching event
     """
     seen = []
 
-    # Avoid Decimal type error when calling this function by converting to float both timeouts
+    # Avoid Decimal type errors and use a monotonic deadline for the total wait.
     eventTimeout = float(eventTimeout)
     maxTime = float(maxTime)
+    if eventTimeout <= 0:
+        raise ValueError("eventTimeout must be greater than zero")
+    deadline = monotonic() + maxTime
 
-    for evt in dev.get_events(timeout=eventTimeout, max_time=maxTime):
+    while True:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+
+        # Read one event at a time. This keeps events after the match in the
+        # device queue for the next wait instead of consuming a whole batch.
+        evt = dev.get_event(timeout=min(eventTimeout, remaining))
+        if evt is None:
+            continue
+
         seen.append(evt)
         if debug:
             log.info(f"> DEBUG BGAPI Evt > {evt}\n")
@@ -491,7 +528,11 @@ def close_connection(dev, conn_handle):
         log.debug("Error while closing central partial connection: %s", ex)
 
 
-def connection_config_params(dev, params: ConnectionParameters):
+def connection_config_params(dev,
+                             params: ConnectionParameters,
+                             *,
+                             default_preferred_phy=None,
+                             default_accepted_phy=PHY_ANY):
     dev.bt.connection.set_default_parameters(
         params.min_interval,
         params.max_interval,
@@ -499,8 +540,13 @@ def connection_config_params(dev, params: ConnectionParameters):
         params.timeout,
         params.min_ce_lenght,
         params.max_ce_lenght)
-    
-    dev.bt.connection.set_default_preferred_phy(connection_open_phy(params.phy), PHY_ANY)
+
+    if default_preferred_phy is None:
+        default_preferred_phy = params.phy
+    dev.bt.connection.set_default_preferred_phy(
+        default_preferred_phy,
+        default_accepted_phy,
+    )
     # ATT MTU must be at least 23. Treat rx_payload_length as payload sizing,
     # not a request to force an invalid MTU during default connection setup.
     if params.rx_payload_length >= 23:
@@ -535,22 +581,42 @@ def connection_set_live_params(dev,
     )
 
 
+def connection_wait_for_phy_status(dev, conn_handle, phy, connTimeout=5.0):
+    return bgapi_check_event(
+        dev,
+        "connection",
+        "phy_status",
+        lambda evt: evt.connection == conn_handle and evt.phy == phy,
+        eventTimeout=1,
+        maxTime=connTimeout,
+    )
+
+
 def connection_set_preferred_phy(dev,
                                  conn_handle,
-                                 params: ConnectionParameters):
-    dev.bt.connection.set_preferred_phy(
+                                 params: ConnectionParameters,
+                                 connTimeout=5.0,
+                                 accepted_phy=PHY_ANY,
+                                 event_dev=None,
+                                 event_conn_handle=None):
+    rsp = dev.bt.connection.set_preferred_phy(
         conn_handle,
         params.phy,
-        PHY_ANY,
+        accepted_phy,
+    )
+    log.info(
+        "PHY preference request: connection=%s preferred_phy=%s accepted_phy=%s result=%s",
+        conn_handle,
+        params.phy,
+        accepted_phy,
+        rsp.result,
     )
     if params.phy != connection_open_phy(params.phy):
-        bgapi_check_event(
-                    dev,
-                    "connection",
-                    "phy_status",
-                    lambda evt: evt.connection == conn_handle and evt.phy == params.phy,
-                    eventTimeout=1,
-                    maxTime=5,
+        connection_wait_for_phy_status(
+            event_dev if event_dev is not None else dev,
+            event_conn_handle if event_conn_handle is not None else conn_handle,
+            params.phy,
+            connTimeout=connTimeout,
         )
 
 
@@ -576,14 +642,18 @@ def connect_devices(central,
 
     central_addr = central.bt.system.get_identity_address().address
 
-    connection_config_params(central, parameters)
-    connection_config_params(peripheral, parameters)
-
-    log.info( "connTimeout=%r (%s), evtTimeout=%r (%s)",
-              connTimeout,
-              type(connTimeout),
-              evtTimeout,
-              type(evtTimeout),
+    reference_2m_sequence = parameters.phy == PHY_2M
+    connection_config_params(
+        central,
+        parameters,
+        default_preferred_phy=PHY_1M if reference_2m_sequence else None,
+        default_accepted_phy=PHY_ANY,
+    )
+    connection_config_params(
+        peripheral,
+        parameters,
+        default_preferred_phy=PHY_1M if reference_2m_sequence else None,
+        default_accepted_phy=(PHY_1M | PHY_2M) if reference_2m_sequence else PHY_ANY,
     )
 
     for attempt in range(max_retries):
@@ -628,7 +698,50 @@ def connect_devices(central,
             peripheral_conn = peripheral_event.connection
 
             if is_conn_handle_valid(central_conn) and is_conn_handle_valid(peripheral_conn):
-                connection_set_preferred_phy(central, central_conn, parameters)
+                log.info(
+                    "Waiting up to %.3f s (7 connection intervals) for connection.parameters",
+                    connTimeout,
+                )
+                connection_parameters_event = bgapi_check_event(
+                    central,
+                    "connection",
+                    "parameters",
+                    lambda evt: evt.connection == central_conn,
+                    eventTimeout=evtTimeout,
+                    maxTime=connTimeout,
+                )
+                log.info(
+                    "Connection parameters established: interval=%s latency=%s timeout=%s",
+                    connection_parameters_event.interval,
+                    connection_parameters_event.latency,
+                    connection_parameters_event.timeout,
+                )
+
+                if reference_2m_sequence:
+                    log.info(
+                        "Waiting for peripheral connection.phy_status at initial 1M PHY"
+                    )
+                    connection_wait_for_phy_status(
+                        peripheral,
+                        peripheral_conn,
+                        PHY_1M,
+                        connTimeout=connTimeout,
+                    )
+
+                log.info(
+                    "Waiting up to %.3f s (7 connection intervals) for connection.phy_status on %s",
+                    connTimeout,
+                    "peripheral" if reference_2m_sequence else "central",
+                )
+                connection_set_preferred_phy(
+                    central,
+                    central_conn,
+                    parameters,
+                    connTimeout= 5.0 * connTimeout,
+                    accepted_phy=PHY_2M if reference_2m_sequence else PHY_ANY,
+                    event_dev=peripheral if reference_2m_sequence else None,
+                    event_conn_handle=peripheral_conn if reference_2m_sequence else None,
+                )
                 log.info("Devices connected")
                 return central_conn, peripheral_conn
 

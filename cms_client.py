@@ -8,8 +8,10 @@ control to `cmsd.py` and `cms_bench.py`.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 from datetime import datetime
+import difflib
 import hashlib
 from html import escape as html_escape
 import json
@@ -33,6 +35,16 @@ from typing import Any, Callable
 from tqdm import tqdm
 
 from cms_colors import COLOR_CHOICES, ColorFormatter, color_formatter, state_role
+from cms_output import (
+    TestExecutionRenderer,
+    create_console,
+    print_bench_status,
+    print_health_report,
+    print_measurement_result,
+    print_measurement_summary,
+    print_saved_measurements,
+    print_test_catalog,
+)
 from cms_diff_comparison import (
     ComparisonStatus,
     DifferentialPairingError,
@@ -41,6 +53,7 @@ from cms_diff_comparison import (
     prepare_comparison_inputs,
     render_diff_comparison_table,
     write_diff_comparison_report,
+    write_diff_excel_report,
 )
 from cms_protocol import (
     CMS_OBSERVATION_PROTOCOL_VERSION,
@@ -79,6 +92,12 @@ from cms_variable_filters import (
     validate_variable_filters,
     variable_help_text,
 )
+from apps.sisdk_manager import (
+    DEFAULT_OUTPUT_ROOT as SISDK_CACHE_ROOT,
+    ArtifactoryError,
+    list_builds,
+    list_sdk_versions,
+)
 from utils.config_loader import (
     load_test_config,
     validate_test_config_data,
@@ -86,6 +105,12 @@ from utils.config_loader import (
 )
 
 CMS_CLIENT_CONFIG = "cms_client_config.json"
+FW_DATA_FILENAME = "fw_data.json"
+ARTIFACT_CACHE_SCHEMA_VERSION = 1
+REQUIRED_CACHED_FIRMWARE_ROLES = frozenset(
+    {"dut_dcdc", "dut_no_dcdc", "tester", "bootloader"}
+)
+FIRMWARE_CACHE_IMAGE_SUFFIXES = {".s37", ".hex"}
 
 _MEASUREMENT_ID_TIMESTAMP_RE = re.compile(
     r"(?P<date>\d{8})T(?P<time>\d{6})(?:\d{1,6})?Z"
@@ -115,7 +140,11 @@ def _junit_duration(value: str) -> float:
         return 0.0
 
 
-def _write_junit_html_report(xml_path: Path) -> Path:
+def _write_junit_html_report(
+    xml_path: Path,
+    *,
+    output_path: Path | None = None,
+) -> Path:
     """Render one JUnit XML report as a self-contained local HTML report."""
 
     root = ET.parse(xml_path).getroot()
@@ -154,7 +183,7 @@ def _write_junit_html_report(xml_path: Path) -> Path:
         ),
     }
     report_title = xml_path.stem
-    report_path = xml_path.with_suffix(".html")
+    report_path = output_path or xml_path.with_suffix(".html")
     page: list[str] = [
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
@@ -230,8 +259,46 @@ def _write_junit_html_report(xml_path: Path) -> Path:
         page.append("</details>")
 
     page.append("</section></body></html>")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("".join(page), encoding="utf-8")
     return report_path
+
+
+def _write_measurement_test_results_report(
+    client: CMSClient,
+    measurement_id: str,
+) -> Path:
+    """Render the campaign JUnit artifact as HTML without retaining its XML copy."""
+
+    campaign_artifact = next(
+        (
+            artifact
+            for artifact in client.list_measurement_artifacts(measurement_id)
+            if Path(artifact.name.replace("\\", "/")).name.lower() == "campaign.xml"
+            and (
+                artifact.result_type is ResultType.PYTEST_JUNIT
+                or Path(artifact.name.replace("\\", "/")).suffix.lower() == ".xml"
+            )
+        ),
+        None,
+    )
+    if campaign_artifact is None:
+        raise RuntimeError(
+            f"campaign JUnit report is unavailable for measurement: {measurement_id}"
+        )
+
+    report_path = (
+        Path("artifacts")
+        / _friendly_measurement_directory_name(measurement_id)
+        / "campaign.html"
+    )
+    with tempfile.TemporaryDirectory(prefix="cms-result-") as temp_dir:
+        xml_path = client.download_artifact(
+            measurement_id,
+            campaign_artifact.name,
+            Path(temp_dir),
+        )
+        return _write_junit_html_report(xml_path, output_path=report_path)
 TERMINAL_MEASUREMENT_STATES = frozenset(
     {
         MeasurementState.PASSED,
@@ -312,6 +379,7 @@ class CMSClientConfig:
     api_token: str = ""
     timeout_s: float = 30.0
     target: dict[str, str] | None = None
+    artifactory: dict[str, str] | None = None
     build: dict[str, str] | None = None
     tools: dict[str, str] | None = None
     diff: dict[str, str] | None = None
@@ -638,8 +706,21 @@ class CMSClient:
         upload_results_to_database: bool = True,
         debug_artifact_streaming: bool = False,
         custom_config_set_data: list[dict[str, Any]] | None = None,
+        samples: int = 1,
     ) -> MeasurementResult:
         """Start a remote test using the most recently staged firmware."""
+
+        if type(samples) is not int or samples < 1:
+            raise ValueError("samples must be a positive integer")
+        if mode is not MeasurementMode.DIFF and samples != 1:
+            raise ValueError("--samples is only supported with --mode diff")
+        if mode is MeasurementMode.DIFF:
+            if config != "default":
+                raise ValueError("differential sampling only supports the default config")
+            if variable_filters:
+                raise ValueError("differential sampling does not support variable filters")
+            if custom_config_set_data is not None:
+                raise ValueError("differential sampling does not support custom config sets")
 
         config_hash = ""
         custom_config_data = None
@@ -674,6 +755,7 @@ class CMSClient:
             "run_name": run_name,
             "upload_results_to_database": upload_results_to_database,
             "debug_artifact_streaming": debug_artifact_streaming,
+            "samples": samples,
         }
         if custom_config_data is not None:
             request["custom_config_data"] = custom_config_data
@@ -1196,11 +1278,16 @@ def load_client_config(path: str | Path = CMS_CLIENT_CONFIG) -> CMSClientConfig:
             timeout_s=float(raw_endpoint.get("timeout_s", daemon.get("timeout_s", 30.0))),
         )
 
+    raw_artifactory = config.get("artifactory", {})
+    if not isinstance(raw_artifactory, dict):
+        raise ValueError("cms_client_config.json artifactory must be an object")
+
     return CMSClientConfig(
         base_url=base_url,
         api_token=str(daemon.get("api_token", config.get("api_token", "silabs-cms"))),
         timeout_s=float(daemon.get("timeout_s", config.get("timeout_s", 30.0))),
         target={str(key): str(value) for key, value in config.get("target", {}).items()},
+        artifactory={str(key): str(value) for key, value in raw_artifactory.items()},
         build={str(key): str(value) for key, value in config.get("build", {}).items()},
         tools={str(key): str(value) for key, value in config.get("tools", {}).items()},
         diff={str(key): str(value) for key, value in config.get("diff", {}).items()},
@@ -1291,8 +1378,32 @@ def _add_bench_endpoint_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--bench-ip", default="", help="one-shot bench host name or IP address")
 
 
+class CMSCLIArgumentParser(argparse.ArgumentParser):
+    """Keep unknown-command errors concise while retaining argparse behavior."""
+
+    command_names: tuple[str, ...] = ()
+
+    def error(self, message: str) -> None:
+        prefix = "argument command: invalid choice: "
+        if message.startswith(prefix):
+            command_repr = message[len(prefix) :].partition(" (choose from ")[0]
+            try:
+                command = ast.literal_eval(command_repr)
+            except (SyntaxError, ValueError):
+                command = command_repr.strip("'\"")
+            if isinstance(command, str):
+                matches = difflib.get_close_matches(
+                    command.lower(), self.command_names, n=1, cutoff=0.6
+                )
+                error = f"unknown command {command!r}"
+                if matches:
+                    error += f". Did you mean {matches[0]!r}?"
+                self.exit(2, f"{self.prog}: error: {error}\n")
+        super().error(message)
+
+
 def build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = CMSCLIArgumentParser(
         prog="cms",
         description="CMS bench client",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1352,6 +1463,11 @@ def build_cli_parser() -> argparse.ArgumentParser:
     )
     _add_color_argument(health)
     _add_bench_endpoint_arguments(health)
+    health.add_argument(
+        "--verbose",
+        action="store_true",
+        help="show every health diagnostic and its details",
+    )
     status = subparsers.add_parser("status", help="show bench status")
     _add_color_argument(status)
     tests = subparsers.add_parser("tests", aliases=["TESTS"], help="list test modes and features")
@@ -1419,18 +1535,40 @@ def build_cli_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_color_argument(build)
-    build.add_argument("targets", nargs="*", help="optional .slcp targets or app directories")
+    build.add_argument("targets", nargs="*", help="optional SDK app, device profile, or bootloader target")
     build.add_argument("--action", default="build", choices=["generate", "upgrade", "build", "rebuild"])
+    build.add_argument(
+        "--clean",
+        action="store_true",
+        help=(
+            "nuke the configured build root (default: .fw_build), including firmware outputs "
+            "and the SiSDK cache there; prompts [n/Y]"
+        ),
+    )
     build.add_argument("--sdk-package-path", default="", help="override unpacked SiSDK package path")
+    build.add_argument("--sisdk-version", default="", help="override SiSDK release or installed package version")
+    build.add_argument("--build-number", "-bn", default="", help="override Artifactory build number")
+    build.add_argument("--device", default="", help="select one configured app profile")
+    build.add_argument(
+        "--artifactory",
+        action="store_true",
+        help=(
+            "use Artifactory SDK builds configured in cms_client_config.json; "
+            "--diff requires a release and build number for each variant"
+        ),
+    )
     build.add_argument("--build-root", default="", help="override firmware build root")
-    build.add_argument("--bootloader-slcp", default="", help="override bootloader SLCP path")
     build.add_argument(
         "--diff",
         action="store_true",
         help=(
-            "build configured version1 and version2 SiSDK packages in isolated diff roots"
+            "build version1 and version2 SiSDK packages in isolated diff roots"
         ),
     )
+    build.add_argument("--sisdkv1", default="", help="SiSDK release for differential variant version1")
+    build.add_argument("--v1build", default="", help="Artifactory build number for differential variant version1")
+    build.add_argument("--sisdkv2", "--sisdk2", dest="sisdkv2", default="", help="SiSDK release for differential variant version2")
+    build.add_argument("--v2build", default="", help="Artifactory build number for differential variant version2")
     _add_bench_endpoint_arguments(build)
 
     send_fw = subparsers.add_parser(
@@ -1443,7 +1581,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
             "  cms SEND_FW\n"
             "  cms SEND_FW --diff\n\n"
             "Defaults:\n"
-            "  Firmware images and sl_bt.xapi are discovered from the configured build root.\n\n"
+            "  Firmware and sl_bt.xapi are discovered from the configured build root, or select an SDK cache build with --sisdk-version and --build-number.\n\n"
             "Next:\n"
             "  Run cms TEST --mode default --feature beacon --config-name default --preview before starting a test.\n"
             "  After cms SEND_FW --diff, run cms TEST --mode diff --feature beacon --verbose."
@@ -1467,9 +1605,23 @@ def build_cli_parser() -> argparse.ArgumentParser:
     send_fw.add_argument("--board", default="", help="target board id")
     send_fw.add_argument("--device", default="", help="target device id")
     send_fw.add_argument("--git-commit", default="", help="firmware source commit")
-    send_fw.add_argument("--sisdk-version", default="", help="SiSDK version")
+    send_fw.add_argument(
+        "--sisdk-version",
+        default="",
+        help="SiSDK release to select from the artifact cache (YYYY.MM)",
+    )
+    send_fw.add_argument(
+        "--build-number",
+        "-bn",
+        default="",
+        help="numeric SiSDK build to select from the artifact cache",
+    )
     send_fw.add_argument("--sisdk-commit", default="", help="SiSDK commit")
-    send_fw.add_argument("--build-root", default="", help="override firmware build root used for provenance")
+    send_fw.add_argument(
+        "--build-root",
+        default="",
+        help="override firmware build root; unavailable with SDK cache selectors",
+    )
     send_fw.add_argument("--requested-by", default="", help="request owner")
 
     staged = subparsers.add_parser(
@@ -1536,6 +1688,13 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="BLE feature name, or all to select every available feature",
     )
     test.add_argument("--config-name", default="default", help="test config")
+    test.add_argument(
+        "--samples",
+        type=int,
+        default=None,
+        metavar="N",
+        help="number of measurements per differential job (positive integer; default: 1)",
+    )
     test.add_argument(
         "--variable",
         action="append",
@@ -1658,6 +1817,41 @@ def build_cli_parser() -> argparse.ArgumentParser:
     )
     _add_color_argument(measurement)
     measurement.add_argument("measurement_id")
+
+    result = subparsers.add_parser(
+        "result",
+        aliases=["RESULT"],
+        help="show the concise result summary for a measurement",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  cms RESULT --summary\n"
+            "  cms RESULT --id <measurement_id> --summary\n"
+            "  cms RESULT --test-results\n"
+            "  cms RESULT --id <measurement_id> --summary --test-results\n\n"
+            "Defaults:\n"
+            "  --id omitted uses last_measurement.measurement_id from the client config.\n"
+            "  With no output option, RESULT prints the summary."
+        ),
+    )
+    _add_color_argument(result)
+    result.add_argument(
+        "--id",
+        dest="measurement_id",
+        default="",
+        metavar="MEASUREMENT_ID",
+        help="measurement to inspect; defaults to the last measurement saved in client config",
+    )
+    result.add_argument(
+        "--summary",
+        action="store_true",
+        help="print the concise test summary to stdout",
+    )
+    result.add_argument(
+        "--test-results",
+        action="store_true",
+        help="create an HTML report from the measurement campaign JUnit XML",
+    )
 
     watch = subparsers.add_parser(
         "watch",
@@ -1829,6 +2023,15 @@ def build_cli_parser() -> argparse.ArgumentParser:
     recipes.add_argument("--measurement-id", default="<measurement_id>", help="measurement ID used in WATCH and ARTIFACTS examples")
     recipes.add_argument("--cursor", type=_non_negative_int, default=0, help="cursor used in reconnect examples")
     recipes.add_argument("--out-dir", default="artifacts", help="artifact output directory used in examples")
+    command_names: list[str] = []
+    seen_parsers: set[int] = set()
+    for name, command_parser in subparsers.choices.items():
+        parser_id = id(command_parser)
+        if parser_id in seen_parsers:
+            continue
+        seen_parsers.add(parser_id)
+        command_names.append(name)
+    parser.command_names = tuple(command_names)
     return parser
 
 
@@ -1853,25 +2056,43 @@ def _measurement_exit_code(
     }.get(state, CMSCLIExitCode.CLIENT_ERROR)
 
 
+def _requested_color_mode(argv: list[str] | None) -> str:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    for index, argument in enumerate(arguments):
+        if argument.startswith("--color="):
+            return argument.split("=", 1)[1]
+        if argument == "--color" and index + 1 < len(arguments):
+            return arguments[index + 1]
+    return "auto"
+
+
+def _print_cli_error(error: object, color_mode: str = "auto") -> None:
+    colors = color_formatter(color_mode, stream=sys.stderr)
+    print(colors.color(str(error), "error"), file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
+    color_mode = _requested_color_mode(argv)
     try:
         return int(_main(argv))
     except CMSConnectionError as exc:
-        print(str(exc), file=sys.stderr)
+        _print_cli_error(exc, color_mode)
         return int(CMSCLIExitCode.CONNECTION_FAILURE)
     except CMSProtocolMismatchError as exc:
-        print(str(exc), file=sys.stderr)
+        _print_cli_error(exc, color_mode)
         return int(CMSCLIExitCode.PROTOCOL_MISMATCH)
     except CMSDaemonError as exc:
-        print(str(exc), file=sys.stderr)
+        _print_cli_error(exc, color_mode)
         return int(CMSCLIExitCode.CLIENT_ERROR)
     except (OSError, RuntimeError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
+        _print_cli_error(exc, color_mode)
         return int(CMSCLIExitCode.CLIENT_ERROR)
 
 
 def _main(argv: list[str] | None = None) -> int:
     args = build_cli_parser().parse_args(argv)
+    if args.command in {"send_fw", "SEND_FW"}:
+        args._send_fw_cache_selection = _resolve_send_fw_cache_selection(args)
     colors = color_formatter(args.color)
     if args.command in {"custom", "CUSTOM"} and args.config_set:
         args.custom_config_set_data = _load_validated_local_custom_config_set(
@@ -1879,6 +2100,9 @@ def _main(argv: list[str] | None = None) -> int:
             args.config_set,
         )
     client_config = load_client_config(args.config)
+    if args.command in {"build", "BUILD"} and args.clean:
+        return _confirm_and_clean_build_root(args, client_config)
+
     uses_resolved_endpoint = (
         args.command == "health"
         or args.command in {"send_fw", "SEND_FW", "test", "TEST", "custom", "CUSTOM"}
@@ -1903,30 +2127,9 @@ def _main(argv: list[str] | None = None) -> int:
 
     if args.command == "health":
         report = client.get_health()
-        print(f"{colors.state(report.state)}: {report.summary}")
+        console = create_console(args.color)
+        print_health_report(report, verbose=args.verbose, console=console)
         _print_explicit_endpoint_selection(args, client)
-        print(f"bench_id: {report.identity.bench_id}")
-        if report.detected_identity is None:
-            print("detected_dut_identity: unavailable")
-        else:
-            detected = report.detected_identity
-            revision = f" Rev. {detected.radio_board_revision}" if detected.radio_board_revision else ""
-            vcom = "unknown" if detected.vcom_supported is None else str(detected.vcom_supported).lower()
-            print(
-                "detected_radio_board: "
-                f"{detected.radio_board_part_number}{revision} "
-                f"(serial {detected.radio_board_serial_number})"
-            )
-            print(
-                "detected_target_device: "
-                f"{detected.target_device} "
-                f"(canonical {detected.canonical_target_device})"
-            )
-            print(f"detected_dut_jlink_serial: {detected.dut_jlink_serial}")
-            print(f"detected_vcom_supported: {vcom}")
-        for check in report.checks:
-            detail = f" ({check.detail})" if check.detail else ""
-            print(f"{colors.state(check.status.value)} {check.name}: {check.summary}{detail}")
         return (
             CMSCLIExitCode.SUCCESS
             if report.state is not BenchState.ERROR
@@ -1935,11 +2138,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     if args.command == "status":
         status = client.get_status()
-        print(f"{colors.state(status.state)}: {status.identity.bench_id}")
-        if status.active_measurement_id:
-            print(f"active_measurement_id: {status.active_measurement_id}")
-        if status.detail:
-            print(status.detail)
+        print_bench_status(status, color_mode=args.color)
         return (
             CMSCLIExitCode.SUCCESS
             if status.state is not BenchState.ERROR
@@ -1948,11 +2147,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     if args.command in {"tests", "TESTS"}:
         payload = client.list_tests()
-        modes = [mode for mode in payload.get("modes", []) if mode != MeasurementMode.DEBUG.value]
-        print("modes: " + ", ".join(modes))
-        for feature in payload.get("features", []):
-            configs = ", ".join(feature.get("configs", []))
-            print(f"{feature.get('feature', '')}: {configs}")
+        print_test_catalog(payload, color_mode=args.color)
         return CMSCLIExitCode.SUCCESS
 
     if args.command in {"exit_codes", "EXIT_CODES"}:
@@ -2001,6 +2196,22 @@ def _main(argv: list[str] | None = None) -> int:
         _print_measurement_result(client.get_measurement(args.measurement_id), colors=colors)
         return CMSCLIExitCode.SUCCESS
 
+    if args.command in {"result", "RESULT"}:
+        measurement_id = _resolve_result_measurement_id(
+            args.measurement_id,
+            config_path=args.config,
+        )
+        summary = client.get_measurement_summary(measurement_id)
+        if args.summary or not args.test_results:
+            _print_measurement_summary(summary, colors=colors)
+        if args.test_results:
+            report_path = _write_measurement_test_results_report(
+                client,
+                measurement_id,
+            )
+            print(f"test_results_html: {report_path}")
+        return _measurement_exit_code(summary.state)
+
     if args.command in {"watch", "WATCH"}:
         measurement_id = _resolve_watch_measurement_id(
             client,
@@ -2022,7 +2233,17 @@ def _main(argv: list[str] | None = None) -> int:
 
     if args.command in {"test", "TEST"}:
         _print_explicit_endpoint_selection(args, client)
+        if args.samples is not None:
+            if args.samples < 1:
+                raise RuntimeError("--samples must be a positive integer")
+            if args.mode != MeasurementMode.DIFF.value:
+                raise RuntimeError("--samples is only supported with --mode diff")
         variable_filters = parse_variable_filters(args.variable)
+        if args.mode == MeasurementMode.DIFF.value:
+            if args.config_name != "default":
+                raise RuntimeError("differential sampling only supports the default config")
+            if variable_filters:
+                raise RuntimeError("differential sampling does not support variable filters")
         if args.feature == "all" and args.config_name != "default":
             raise RuntimeError("--feature all only supports the default config")
         if args.feature == "all" and variable_filters:
@@ -2050,7 +2271,18 @@ def _main(argv: list[str] | None = None) -> int:
 
     if args.command in {"cancel", "CANCEL"}:
         result = client.cancel_active_test()
-        _print_measurement_result(result, colors=colors)
+        _print_measurement_result(result, colors=colors, show_progress=False)
+        if result.measurement_id:
+            summary = client.get_measurement_summary(result.measurement_id)
+            if summary.counts.total:
+                _print_measurement_summary(
+                    summary,
+                    colors=colors,
+                    show_header=False,
+                    show_failed_tests=False,
+                )
+            else:
+                print("tests: progress unavailable (test plan not available yet)")
         if result.state is MeasurementState.REJECTED:
             return CMSCLIExitCode.TEST_REJECTED
         return (
@@ -2066,7 +2298,7 @@ def _main(argv: list[str] | None = None) -> int:
         if args.list:
             if args.measurement_id or args.get or args.get_results or args.debug:
                 raise RuntimeError("ARTIFACTS --list cannot be combined with download options")
-            _print_saved_measurements(client.list_saved_measurements())
+            _print_saved_measurements(client.list_saved_measurements(), colors=colors)
             return CMSCLIExitCode.SUCCESS
 
         if args.get_results:
@@ -2129,38 +2361,147 @@ def _main(argv: list[str] | None = None) -> int:
         return CMSCLIExitCode.USAGE_ERROR
 
 
-def _print_saved_measurements(measurements: list[dict[str, Any]]) -> None:
+def _print_saved_measurements(
+    measurements: list[dict[str, Any]],
+    *,
+    colors: ColorFormatter | None = None,
+) -> None:
     """Print a compact operator-facing list of retained measurement IDs."""
 
-    if not measurements:
-        print("no recoverable measurements")
-        return
-    for item in measurements:
-        measurement_id = str(item.get("measurement_id", ""))
-        state = str(item.get("state", "unknown")) or "unknown"
-        manifest = "manifest" if bool(item.get("has_manifest", False)) else "files-only"
-        count = int(item.get("artifact_count", 0))
-        modified = str(item.get("last_modified_at", ""))
-        print(f"{measurement_id} state={state} artifacts={count} {manifest} modified={modified}")
+    colors = colors or color_formatter("never")
+    print_saved_measurements(
+        measurements,
+        color_mode="always" if colors.enabled else "never",
+    )
+
+
+def _resolve_send_fw_cache_selection(
+    args: argparse.Namespace,
+) -> tuple[str, str, Path] | None:
+    release_value = str(getattr(args, "sisdk_version", "")).strip()
+    build_number = str(getattr(args, "build_number", "")).strip()
+    if not release_value and not build_number:
+        return None
+    if not release_value or not build_number:
+        raise RuntimeError("--sisdk-version and --build-number/-bn must be used together")
+    if getattr(args, "request_json", ""):
+        raise RuntimeError("SDK cache selectors cannot be combined with --request-json")
+    if getattr(args, "diff", False):
+        raise RuntimeError("SDK cache selectors cannot be combined with --diff")
+    if getattr(args, "build_root", ""):
+        raise RuntimeError(
+            "SDK cache selectors use the repository SiSDK cache and cannot be combined with --build-root"
+        )
+    if any(
+        getattr(args, option, "")
+        for option in ("dut_image", "tester_image", "bootloader_image")
+    ):
+        raise RuntimeError("SDK cache selectors cannot be combined with explicit firmware image paths")
+
+    release_match = re.fullmatch(r"(\d{4}\.\d+)(?:\.\d+)?", release_value)
+    if release_match is None:
+        raise RuntimeError("--sisdk-version must use the SiSDK release format YYYY.MM")
+    if not build_number.isdecimal():
+        raise RuntimeError("--build-number/-bn must be a numeric SiSDK build number")
+
+    release = release_match.group(1)
+    cache_base = SISDK_CACHE_ROOT.resolve()
+    cache_root = (SISDK_CACHE_ROOT / release / build_number).resolve()
+    if not cache_root.is_relative_to(cache_base):
+        raise RuntimeError(f"Selected SDK cache path escapes {cache_base}: {cache_root}")
+    return release, build_number, cache_root
+
+
+def _sisdk_release_from_version(version: str) -> str:
+    match = re.fullmatch(r"(\d{4}\.\d+)(?:\.\d+)?", version.strip())
+    if match is None:
+        raise RuntimeError(f"Invalid SiSDK version in build provenance: {version!r}")
+    return match.group(1)
+
+
+def _resolve_path_under(root: Path, value: str, label: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = root / path
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise RuntimeError(f"{label} escapes its cache directory: {path}")
+    return resolved
+
+
+def _validate_selected_cached_build(
+    cache_root: Path,
+    release: str,
+    build_number: str,
+) -> tuple[dict[str, Any], dict[str, Path]]:
+    fw_data_path = cache_root / FW_DATA_FILENAME
+    fw_data = _read_json_file(fw_data_path)
+    if not isinstance(fw_data, dict):
+        raise RuntimeError(f"Cached build manifest is invalid: {fw_data_path}")
+    cache = fw_data.get("cache", {})
+    if cache != {
+        "schema_version": ARTIFACT_CACHE_SCHEMA_VERSION,
+        "release": release,
+        "build_number": build_number,
+    }:
+        raise RuntimeError(f"Cached build manifest selection metadata does not match: {fw_data_path}")
+    firmware = fw_data.get("firmware", {})
+    sdk = fw_data.get("sdk", {})
+    if not isinstance(firmware, dict) or not isinstance(sdk, dict):
+        raise RuntimeError(f"Cached build manifest has incomplete SDK or firmware data: {fw_data_path}")
+    if _sisdk_release_from_version(str(sdk.get("version", ""))) != release:
+        raise RuntimeError(f"Cached build manifest SiSDK release does not match {release}")
+    if str(sdk.get("build_number") or sdk.get("artifactory_build") or "") != build_number:
+        raise RuntimeError(f"Cached build manifest SiSDK build does not match {build_number}")
+
+    firmware_cfg = dict(firmware)
+    firmware_cfg["build_root"] = str(cache_root)
+    image_paths = {
+        role: _discover_built_firmware(role, firmware_cfg, cached_build=True)
+        for role in REQUIRED_CACHED_FIRMWARE_ROLES
+    }
+    build = fw_data.get("build", {})
+    if not isinstance(build, dict) or not build.get("xapi"):
+        raise RuntimeError(f"Cached build manifest has no SiSDK xapi path: {fw_data_path}")
+    image_paths["xapi"] = _resolve_path_under(
+        cache_root, str(build["xapi"]), "cached SiSDK xapi file"
+    )
+    return fw_data, image_paths
 
 
 def _request_from_send_fw_args(
     args: argparse.Namespace,
     client_config: CMSClientConfig | None = None,
 ) -> MeasurementRequest:
+    cache_selection = getattr(args, "_send_fw_cache_selection", None)
+    if not hasattr(args, "_send_fw_cache_selection"):
+        cache_selection = (
+            _resolve_send_fw_cache_selection(args)
+            if hasattr(args, "build_number")
+            else None
+        )
     if args.request_json:
         with Path(args.request_json).open("r", encoding="utf-8") as request_file:
             return measurement_request_from_dict(json.load(request_file))
 
     target_cfg = client_config.target if client_config and client_config.target else {}
     build_cfg = client_config.build if client_config and client_config.build else {}
-    build_root = Path(args.build_root or str(build_cfg.get("root", ".fw_build")))
+    if cache_selection is not None:
+        selected_release, selected_build, build_root = cache_selection
+        fw_data, cached_image_paths = _validate_selected_cached_build(
+            build_root,
+            selected_release,
+            selected_build,
+        )
+    else:
+        build_root = Path(args.build_root or str(build_cfg.get("root", ".fw_build")))
+        fw_data = _read_json_file(build_root / FW_DATA_FILENAME)
+        cached_image_paths = {}
     if getattr(args, "diff", False):
         return _request_from_diff_build_manifest(args, build_root)
-    fw_data = _read_json_file(build_root / "fw_data.json")
     if not fw_data:
         raise RuntimeError(
-            f"Build provenance is missing: {build_root / 'fw_data.json'}. "
+            f"Build provenance is missing: {build_root / FW_DATA_FILENAME}. "
             "Run `cms build` before creating a firmware request."
         )
     firmware_cfg = dict(fw_data.get("firmware", {}))
@@ -2184,26 +2525,55 @@ def _request_from_send_fw_args(
     if missing_provenance:
         raise RuntimeError(
             "Build provenance is incomplete in "
-            f"{build_root / 'fw_data.json'}: {', '.join(missing_provenance)}. "
+            f"{build_root / FW_DATA_FILENAME}: {', '.join(missing_provenance)}. "
             "Run `cms build` again before creating a firmware request."
         )
-    _require_matching_build_provenance("SiSDK version", args.sisdk_version, sdk_version)
+    if cache_selection is None:
+        _require_matching_build_provenance("SiSDK version", args.sisdk_version, sdk_version)
     _require_matching_build_provenance("SiSDK commit", args.sisdk_commit, sdk_commit)
-    dut_image_arg = args.dut_image or str(target_cfg.get("dut_image", ""))
-    tester_image_arg = args.tester_image or str(target_cfg.get("tester_image", ""))
-    bootloader_image_arg = args.bootloader_image or str(target_cfg.get("bootloader_image", ""))
+    cached_build = cache_selection is not None
+    built_board = str(firmware_cfg.get("board", ""))
+    built_device = str(firmware_cfg.get("device", ""))
+    if cached_build:
+        _require_matching_build_provenance("board", args.board, built_board)
+        _require_matching_build_provenance("device", args.device, built_device)
+    dut_image_arg = (
+        str(cached_image_paths["dut_dcdc"])
+        if cached_build
+        else args.dut_image or str(target_cfg.get("dut_image", ""))
+    )
+    no_dcdc_arg = str(cached_image_paths["dut_no_dcdc"]) if cached_build else ""
+    tester_image_arg = (
+        str(cached_image_paths["tester"])
+        if cached_build
+        else args.tester_image or str(target_cfg.get("tester_image", ""))
+    )
+    bootloader_image_arg = (
+        str(cached_image_paths["bootloader"])
+        if cached_build
+        else args.bootloader_image or str(target_cfg.get("bootloader_image", ""))
+    )
     dut_image = _firmware_image_from_arg(dut_image_arg, "dut_dcdc", firmware_cfg)
-    no_dcdc_dut_image = _firmware_image_from_arg("", "dut_no_dcdc", firmware_cfg)
+    no_dcdc_dut_image = _firmware_image_from_arg(no_dcdc_arg, "dut_no_dcdc", firmware_cfg)
     tester_image = _firmware_image_from_arg(tester_image_arg, "tester", firmware_cfg)
     bootloader_image = _firmware_image_from_arg(
-        bootloader_image_arg,
-        "bootloader",
-        firmware_cfg,
+        bootloader_image_arg, "bootloader", firmware_cfg
     ) if bootloader_image_arg or firmware_cfg.get("bootloader_app_hash") else None
+    dut_sha_fallback = str(target_cfg.get("dut_sha256", firmware_cfg.get("dut_app_hash", "")))
+    tester_sha_fallback = str(target_cfg.get("tester_sha256", firmware_cfg.get("tester_app_hash", "")))
+    bootloader_sha_fallback = str(target_cfg.get("bootloader_sha256", firmware_cfg.get("bootloader_app_hash", "")))
+    request_board = (
+        built_board if cached_build
+        else args.board or str(target_cfg.get("board", firmware_cfg.get("board", "")))
+    )
+    request_device = (
+        built_device if cached_build
+        else args.device or str(target_cfg.get("device", firmware_cfg.get("device", "")))
+    )
     dut_sha256 = _selected_firmware_sha256(
         dut_image,
         requested=args.dut_sha256,
-        fallback=str(target_cfg.get("dut_sha256", firmware_cfg.get("dut_app_hash", ""))),
+        fallback=dut_sha_fallback,
     )
     no_dcdc_dut_sha256 = _selected_firmware_sha256(
         no_dcdc_dut_image,
@@ -2213,37 +2583,37 @@ def _request_from_send_fw_args(
     tester_sha256 = _selected_firmware_sha256(
         tester_image,
         requested=args.tester_sha256,
-        fallback=str(target_cfg.get("tester_sha256", firmware_cfg.get("tester_app_hash", ""))),
+        fallback=tester_sha_fallback,
     )
     bootloader_sha256 = (
         _selected_firmware_sha256(
             bootloader_image,
             requested=args.bootloader_sha256,
-            fallback=str(
-                target_cfg.get("bootloader_sha256", firmware_cfg.get("bootloader_app_hash", ""))
-            ),
+            fallback=bootloader_sha_fallback,
         )
         if bootloader_image is not None
         else ""
     )
     sdk_package_path = Path(str(sdk_cfg.get("package_path", "")))
-    if not sdk_package_path.is_dir():
-        raise RuntimeError(
-            "Selected firmware build does not record a usable SiSDK package path: "
-            f"{sdk_package_path}"
-        )
-    sisdk_name = _sisdk_name_from_properties(sdk_package_path)
+    sisdk_name = str(fw_data.get("sdk_id", "")).strip()
+    if not sisdk_name and sdk_package_path.is_dir():
+        sisdk_name = _sisdk_name_from_properties(sdk_package_path)
     if not sisdk_name:
         raise RuntimeError(
-            "Selected SiSDK package does not declare an SDK id in .properties: "
+            "Selected firmware build does not record a usable SiSDK id or package path: "
             f"{sdk_package_path}"
         )
-    xapi_file = sdk_package_path / "bluetooth_le_host" / "api" / "sl_bt.xapi"
-    if not xapi_file.is_file():
-        raise RuntimeError(
-            "Selected SiSDK BGAPI definition does not exist: "
-            f"{xapi_file}"
-        )
+    if cached_build:
+        xapi_file = cached_image_paths["xapi"]
+    else:
+        xapi_file = Path(str(fw_data.get("build", {}).get("xapi", "")))
+        if not xapi_file.is_file():
+            xapi_file = sdk_package_path / "bluetooth_le_host" / "api" / "sl_bt.xapi"
+        if not xapi_file.is_file():
+            raise RuntimeError(
+                "Selected SiSDK BGAPI definition does not exist: "
+                f"{xapi_file}"
+            )
     xapi_hash = _sha256_file(xapi_file)
     if recorded_xapi_hash != xapi_hash:
         raise RuntimeError(
@@ -2283,8 +2653,8 @@ def _request_from_send_fw_args(
                 sha256=bootloader_sha256,
             ) if bootloader_image is not None else None,
             bootloader_img_hash=bootloader_sha256,
-            board=args.board or str(target_cfg.get("board", firmware_cfg.get("board", ""))),
-            device=args.device or str(target_cfg.get("device", firmware_cfg.get("device", ""))),
+            board=request_board,
+            device=request_device,
             xapi_file=FirmwareImage(
                 name=xapi_file.name,
                 url=str(xapi_file),
@@ -2295,6 +2665,8 @@ def _request_from_send_fw_args(
             sisdk_name=sisdk_name,
             sisdk_source=sdk_source,
             sisdk_version=sdk_version,
+            sisdk_artifactory_version=str(sdk_cfg.get("artifactory_version", "")),
+            sisdk_artifactory_build=str(sdk_cfg.get("artifactory_build", "")),
             sisdk_commit=sdk_commit,
             sisdk_hash=sdk_hash,
             vcom=vcom_metadata,
@@ -2329,6 +2701,33 @@ def _request_from_diff_build_manifest(args: argparse.Namespace, build_root: Path
             raise RuntimeError(f"Differential {name} build manifest has no firmware artifacts")
         xapi_path = str(build.get("xapi", ""))
         xapi_hash = str(sdk.get("xapi_sha256", ""))
+        metadata = variant.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {"status": "unavailable", "reason": "build metadata missing"}
+        else:
+            metadata = dict(metadata)
+            expected_build = str(sdk.get("build_number", ""))
+            if (metadata.get("version") != sdk.get("version")
+                    or str(metadata.get("build_number", "")) != expected_build or not expected_build):
+                raise RuntimeError(f"Differential {name} SDK metadata identity does not match firmware")
+            lock = metadata.get("conan_lock")
+            if isinstance(lock, dict) and lock.get("status") == "complete":
+                try:
+                    lock_path = Path(lock["path"])
+                    if _sha256_file(lock_path) != lock.get("sha256"):
+                        raise ValueError("lockfile hash mismatch")
+                    content = json.loads(lock_path.read_text(encoding="utf-8"))
+                    entries = content["requires"]
+                    if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+                        raise ValueError("invalid lockfile requires")
+                    metadata["libraries"] = entries
+                    metadata["status"] = "complete"
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    metadata["status"] = "unavailable"
+                    metadata["reason"] = str(error)
+            else:
+                metadata["status"] = "unavailable"
+                metadata["reason"] = "lockfile unavailable"
         all_role_images = tuple(
             FirmwareRoleImage(
                 role=str(item.get("role", "")),
@@ -2368,8 +2767,11 @@ def _request_from_diff_build_manifest(args: argparse.Namespace, build_root: Path
             xapi_file_hash=xapi_hash,
             sisdk_source=str(sdk.get("source", "")),
             sisdk_version=str(sdk.get("version", "")),
+            sisdk_artifactory_version=str(sdk.get("artifactory_version", "")),
+            sisdk_artifactory_build=str(sdk.get("artifactory_build", "")),
             sisdk_commit=str(sdk.get("commit", "")),
             sisdk_hash=str(sdk.get("hash", "")),
+            sisdk_metadata=metadata,
             role_images=tuple(item for item in all_role_images if item.role != "bootloader"),
         )
 
@@ -2417,18 +2819,362 @@ def _sisdk_name_from_properties(sdk_package_path: Path) -> str:
     return ""
 
 
+def _confirm_and_clean_build_root(
+    args: argparse.Namespace,
+    client_config: CMSClientConfig,
+) -> int:
+    build_options = (
+        args.action != "build",
+        bool(args.targets),
+        bool(args.sdk_package_path),
+        bool(args.sisdk_version),
+        bool(args.build_number),
+        bool(args.device),
+        bool(args.artifactory),
+        bool(args.diff),
+        bool(args.sisdkv1 or args.v1build or args.sisdkv2 or args.v2build),
+    )
+    if any(build_options):
+        raise RuntimeError(
+            "--clean cannot be combined with build, SDK, Artifactory, or differential options; "
+            "--config and --build-root are supported"
+        )
+
+    repo_root = Path(__file__).resolve().parent
+    build_config = client_config.build or {}
+    configured_root = args.build_root or build_config.get("root") or ".fw_build"
+    build_root = Path(configured_root).expanduser()
+    if not build_root.is_absolute():
+        build_root = repo_root / build_root
+    build_root = build_root.resolve()
+
+    if build_root == repo_root or repo_root.is_relative_to(build_root):
+        raise RuntimeError(
+            f"Refusing to clean a directory that contains the repository: {build_root}"
+        )
+
+    print("CMS build clean recursively deletes the selected firmware build root.")
+    print(f"Target: {build_root}")
+    if build_root == (repo_root / ".fw_build").resolve():
+        print(
+            "This also deletes firmware outputs and the cached SiSDK ZIPs, extracted "
+            "packages, and status.json files under .fw_build."
+        )
+    print("Press Enter or type Y to proceed; type N to leave everything untouched.")
+
+    while True:
+        try:
+            answer = input("Nuke this build root? [n/Y] ").strip().casefold()
+        except EOFError:
+            print("No confirmation received; clean cancelled.")
+            return CMSCLIExitCode.SUCCESS
+
+        if answer in {"", "y", "yes"}:
+            break
+        if answer in {"n", "no"}:
+            print("Clean cancelled; no files were removed.")
+            return CMSCLIExitCode.SUCCESS
+        print("Please enter Y or N.")
+
+    config_path = Path(args.config).expanduser().resolve()
+    command = [
+        sys.executable,
+        str(repo_root / "apps" / "app_manager.py"),
+        "clean",
+        "--config",
+        str(config_path),
+        "--build-root",
+        str(build_root),
+    ]
+    return subprocess.run(command, check=False, cwd=repo_root).returncode
+
+
+def _sisdk_release(version: str) -> str:
+    match = re.fullmatch(r"(\d{4}\.\d+)(?:\.\d+)?", version.strip())
+    return match.group(1) if match else ""
+
+
+def _configured_local_sdk_version(
+    config_path: str | Path,
+    client_config: CMSClientConfig,
+    sdk_package_path: str = "",
+) -> str:
+    target = client_config.target or {}
+    configured_path = sdk_package_path or str(target.get("sisdk_package_path", ""))
+    if configured_path:
+        sdk_path = Path(configured_path).expanduser()
+        if not sdk_path.is_absolute():
+            sdk_path = (Path(config_path).expanduser().resolve().parent / sdk_path).resolve()
+        properties_path = sdk_path / ".properties"
+        if properties_path.is_file():
+            for line in properties_path.read_text(encoding="utf-8").splitlines():
+                key, separator, value = line.partition("=")
+                if separator and key.strip() == "version" and value.strip():
+                    return value.strip()
+    return str(target.get("sisdk", "")).strip()
+
+
+def _prompt_for_sdk_option(
+    title: str,
+    options: list[str],
+    *,
+    default: str = "",
+) -> str:
+    if not options:
+        raise RuntimeError(f"No options are available for {title}.")
+
+    print(title)
+    for index, option in enumerate(options, start=1):
+        marker = " (default)" if option == default else ""
+        print(f"  {index}. {option}{marker}")
+
+    while True:
+        try:
+            answer = input(f"Select {title.lower()} [1-{len(options)}]: ").strip()
+        except EOFError as error:
+            raise RuntimeError("No SDK selection was received; build cancelled.") from error
+        if not answer and default in options:
+            return default
+        if answer in options:
+            return answer
+        if answer.isdecimal():
+            index = int(answer)
+            if 1 <= index <= len(options):
+                return options[index - 1]
+        print("Please enter one of the listed values or its number.")
+
+
+def _choose_artifactory_sdk_selection(*, default_version: str = "") -> tuple[str, str]:
+    try:
+        versions = list(reversed(list_sdk_versions()))
+    except ArtifactoryError as error:
+        raise RuntimeError(f"Could not list SiSDK releases in Artifactory: {error}") from error
+    if not versions:
+        raise RuntimeError("No SiSDK releases were found in Artifactory.")
+
+    version = _prompt_for_sdk_option(
+        "Available SiSDK versions:",
+        versions,
+        default=default_version if default_version in versions else "",
+    )
+    try:
+        builds = list_builds(version)
+    except ArtifactoryError as error:
+        raise RuntimeError(f"Could not list SiSDK {version} builds in Artifactory: {error}") from error
+    if not builds:
+        raise RuntimeError(f"No builds were found for SiSDK {version} in Artifactory.")
+
+    latest_builds = list(reversed(builds[-10:]))
+    build = _prompt_for_sdk_option(
+        f"Latest builds for SiSDK {version}:",
+        latest_builds,
+    )
+    return version, build
+
+
+def _latest_artifactory_build(version: str) -> str:
+    try:
+        builds = list_builds(version)
+    except ArtifactoryError as error:
+        raise RuntimeError(f"Could not list SiSDK {version} builds in Artifactory: {error}") from error
+    if not builds:
+        raise RuntimeError(f"No builds were found for SiSDK {version} in Artifactory.")
+    return builds[-1]
+
+
+def _confirm_sdk_selection(label: str) -> bool:
+    print(f"SDK selection: {label}")
+    while True:
+        try:
+            answer = input("Use this SDK selection? [Y/n] ").strip().casefold()
+        except EOFError as error:
+            raise RuntimeError("No SDK selection was received; build cancelled.") from error
+        if answer in {"", "y", "yes"}:
+            return True
+        if answer in {"n", "no"}:
+            return False
+        print("Please enter Y or N.")
+
+
+def _resolve_single_sdk_selection(
+    args: argparse.Namespace,
+    config_path: str,
+    client_config: CMSClientConfig,
+    *,
+    use_artifactory: bool,
+) -> tuple[bool, str, str]:
+    """Confirm or interactively change the SDK for a non-differential build."""
+
+    artifactory = client_config.artifactory or {}
+    local_version = _configured_local_sdk_version(
+        config_path,
+        client_config,
+        str(getattr(args, "sdk_package_path", "") or ""),
+    )
+    configured_release = str(artifactory.get("version", "") or "").strip()
+    configured_build = str(artifactory.get("build", "") or "").strip()
+    explicit_selection = bool(
+        getattr(args, "sisdk_version", "")
+        or getattr(args, "build_number", "")
+        or getattr(args, "sdk_package_path", "")
+    )
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+
+    if use_artifactory:
+        version = str(getattr(args, "sisdk_version", "") or configured_release).strip()
+        if not version:
+            version = _sisdk_release(local_version)
+        build = str(getattr(args, "build_number", "") or configured_build).strip()
+        if version and not re.fullmatch(r"\d{4}\.\d+", version):
+            raise RuntimeError("SiSDK release must use the format YYYY.MM")
+        if build and not build.isdecimal():
+            raise RuntimeError("Artifactory build number must be numeric")
+
+        if version and not build:
+            build = _latest_artifactory_build(version)
+        if not version:
+            if not interactive:
+                raise RuntimeError(
+                    "No Artifactory release is configured. Set artifactory.version, "
+                    "configure a local SiSDK package, or select a release interactively."
+                )
+            version, build = _choose_artifactory_sdk_selection(
+                default_version=_sisdk_release(local_version)
+            )
+        elif interactive and not explicit_selection:
+            label = f"SiSDK {version}, Artifactory build {build}"
+            if not _confirm_sdk_selection(label):
+                version, build = _choose_artifactory_sdk_selection(default_version=version)
+        return True, version, build
+
+    local_selection_version = str(getattr(args, "sisdk_version", "") or local_version).strip()
+    if interactive and not explicit_selection:
+        label = (
+            f"SiSDK {local_selection_version}, local package "
+            "(no Artifactory build number recorded)"
+            if local_selection_version
+            else "configured local SiSDK package (no Artifactory build number recorded)"
+        )
+        if not _confirm_sdk_selection(label):
+            default_release = configured_release or _sisdk_release(local_version)
+            version, build = _choose_artifactory_sdk_selection(default_version=default_release)
+            return True, version, build
+
+    if local_selection_version:
+        print(
+            f"Using local SiSDK package: version={local_selection_version} "
+            "build=not recorded"
+        )
+    else:
+        print("Using configured local SiSDK package; Artifactory build number is not recorded.")
+    return False, local_selection_version, ""
+
+
 def _run_local_build(args: argparse.Namespace, config_path: str) -> int:
     is_diff = bool(getattr(args, "diff", False))
+    use_artifactory = bool(getattr(args, "artifactory", False))
+    build_number_override = str(getattr(args, "build_number", "") or "")
+    diff_options = {
+        "sisdkv1": str(getattr(args, "sisdkv1", "") or "").strip(),
+        "v1build": str(getattr(args, "v1build", "") or "").strip(),
+        "sisdkv2": str(getattr(args, "sisdkv2", "") or "").strip(),
+        "v2build": str(getattr(args, "v2build", "") or "").strip(),
+    }
+    if any(diff_options.values()) and not (is_diff and use_artifactory):
+        raise RuntimeError("--sisdkv1/--sisdkv2/--v1build/--v2build require --diff --artifactory")
+    if build_number_override and not use_artifactory:
+        raise RuntimeError("--build-number can only be used with --artifactory")
+    if use_artifactory and args.sdk_package_path:
+        raise RuntimeError(
+            "cms BUILD --artifactory cannot be combined with --sdk-package-path; "
+            "the Artifactory selection supplies the SDK instead"
+        )
+    if use_artifactory and args.action == "clean":
+        raise RuntimeError("cms BUILD clean does not use --artifactory")
+
+    client_config = load_client_config(config_path)
     if not is_diff:
+        use_artifactory, selected_version, selected_build = _resolve_single_sdk_selection(
+            args,
+            config_path,
+            client_config,
+            use_artifactory=use_artifactory,
+        )
+        if use_artifactory:
+            args.artifactory = True
+            args.sisdk_version = selected_version
+            args.build_number = selected_build
+            build_number_override = selected_build
+
+    if use_artifactory:
+        if is_diff:
+            if getattr(args, "sisdk_version", "") or build_number_override:
+                raise RuntimeError(
+                    "--sisdk-version and --build-number cannot be combined with --diff; "
+                    "use per-variant --sisdkv1/--v1build and --sisdkv2/--v2build"
+                )
+            diff_config = client_config.diff or {}
+            resolved = {
+                key: value or str(diff_config.get(key, "")).strip()
+                for key, value in diff_options.items()
+            }
+            for release_key, build_key, release_option, build_option in (
+                ("sisdkv1", "v1build", "--sisdkv1", "--v1build"),
+                ("sisdkv2", "v2build", "--sisdkv2/--sisdk2", "--v2build"),
+            ):
+                release = resolved[release_key]
+                build_number = resolved[build_key]
+                if not release:
+                    raise RuntimeError(
+                        "cms BUILD --diff --artifactory requires both SDK releases; "
+                        f"provide {release_option} or diff.{release_key} in cms_client_config.json"
+                    )
+                if not re.fullmatch(r"\d{4}\.\d+", release):
+                    raise RuntimeError(f"{release_option} must use the SiSDK release format YYYY.MM")
+                if not build_number:
+                    raise RuntimeError(
+                        "cms BUILD --diff --artifactory requires a build number for each SDK; "
+                        f"provide {build_option} or diff.{build_key} in cms_client_config.json"
+                    )
+                if not build_number.isdecimal():
+                    raise RuntimeError(f"{build_option} must be a numeric Artifactory build number")
+            print(
+                "Using differential SiSDK builds from Artifactory: "
+                f"version1={resolved['sisdkv1']} build1={resolved['v1build']}, "
+                f"version2={resolved['sisdkv2']} build2={resolved['v2build']}"
+            )
+        else:
+            artifactory = client_config.artifactory or {}
+            version = str(getattr(args, "sisdk_version", "") or artifactory.get("version", "")).strip()
+            build_number = build_number_override or str(artifactory.get("build", "")).strip()
+            if not version or not build_number:
+                raise RuntimeError(
+                    "cms BUILD --artifactory requires artifactory.version and "
+                    "artifactory.build in cms_client_config.json"
+                )
+            if not re.fullmatch(r"\d{4}\.\d+", version):
+                raise RuntimeError("artifactory.version must use the SiSDK release format YYYY.MM")
+            if not build_number.isdecimal():
+                raise RuntimeError("artifactory.build must be a numeric Artifactory build number")
+            print(f"Using SiSDK from Artifactory: version={version} build={build_number}")
+    elif not is_diff:
         _sync_config_sisdk_version(config_path, args.sdk_package_path)
     cmd = [sys.executable, str(Path("apps") / "app_manager.py"), args.action, *args.targets]
     if is_diff:
         cmd.append("--diff")
+    if use_artifactory:
+        cmd.append("--artifactory")
     for option, value in (
         ("--config", config_path),
         ("--sdk-package-path", args.sdk_package_path),
+        ("--sisdk-version", getattr(args, "sisdk_version", "")),
+        ("--build-number", build_number_override),
+        ("--sisdkv1", diff_options["sisdkv1"]),
+        ("--v1build", diff_options["v1build"]),
+        ("--sisdkv2", diff_options["sisdkv2"]),
+        ("--v2build", diff_options["v2build"]),
+        ("--device", getattr(args, "device", "")),
         ("--build-root", args.build_root),
-        ("--bootloader-slcp", args.bootloader_slcp),
     ):
         if value:
             cmd.extend([option, value])
@@ -2566,23 +3312,72 @@ def _read_json_file(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def _discover_built_firmware(role: str, firmware_cfg: dict[str, Any]) -> Path:
+def _discover_built_firmware(
+    role: str,
+    firmware_cfg: dict[str, Any],
+    *,
+    cached_build: bool = False,
+) -> Path:
     build_root = Path(str(firmware_cfg.get("build_root", ".fw_build")))
     candidates_by_role = {
-        "dut": ["ncp_ble_dut_dcdc", "ncp_ble_dut"],
-        "dut_dcdc": ["ncp_ble_dut_dcdc"],
-        "dut_no_dcdc": ["ncp_ble_dut"],
-        "tester": ["ncp_ble_tester"],
-        "bootloader": ["bootloader-uart-bgapi"],
+        "dut": ("dut_dcdc", "dut_no_dcdc"),
+        "dut_dcdc": ("dut_dcdc",),
+        "dut_no_dcdc": ("dut_no_dcdc",),
+        "tester": ("tester",),
+        "bootloader": ("bootloader",),
     }
-    for app_name in candidates_by_role[role]:
-        app_dir = build_root / app_name
-        matches = sorted(app_dir.rglob("*.s37")) if app_dir.exists() else []
-        if matches:
-            return matches[0]
-    expected = ", ".join(candidates_by_role[role])
+    requested_roles = candidates_by_role.get(role)
+    if requested_roles is None:
+        raise RuntimeError(f"Unsupported built firmware role: {role}")
+
+    manifest_path = build_root / FW_DATA_FILENAME
+    manifest = _read_json_file(manifest_path)
+    if not isinstance(manifest, dict):
+        raise RuntimeError(f"Build provenance is invalid: {manifest_path}")
+    firmware = manifest.get("firmware")
+    artifacts = firmware.get("artifacts") if isinstance(firmware, dict) else None
+    if not isinstance(artifacts, list):
+        raise RuntimeError(
+            f"Build provenance is missing firmware artifacts: {manifest_path}. "
+            "Run `cms BUILD` first or pass an explicit firmware image path."
+        )
+
+    missing_paths: list[str] = []
+    for requested_role in requested_roles:
+        role_artifacts = [
+            artifact
+            for artifact in artifacts
+            if isinstance(artifact, dict) and str(artifact.get("role", "")) == requested_role
+        ]
+        if cached_build and len(role_artifacts) != 1:
+            raise RuntimeError(
+                f"Cached build must contain one {requested_role} firmware artifact: {manifest_path}"
+            )
+        for artifact in role_artifacts:
+            image = str(artifact.get("image", ""))
+            if not image:
+                continue
+            image_path = Path(image).expanduser()
+            if not image_path.is_absolute():
+                image_path = build_root / image_path
+            if cached_build:
+                image_path = _resolve_path_under(build_root, str(image_path), "cached firmware image")
+            expected_sha256 = str(artifact.get("sha256", ""))
+            if cached_build and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+                raise RuntimeError(f"Cached firmware has no valid SHA-256: {image_path}")
+            if expected_sha256 and image_path.is_file() and _sha256_file(image_path) != expected_sha256:
+                raise RuntimeError(f"Built firmware failed its SHA-256 check: {image_path}")
+            if cached_build and image_path.is_file() and image_path.suffix.lower() not in FIRMWARE_CACHE_IMAGE_SUFFIXES:
+                raise RuntimeError(f"Built firmware is not flashable: {image_path}")
+            if image_path.is_file():
+                return image_path
+            missing_paths.append(str(image_path))
+
+    expected = ", ".join(requested_roles)
+    detail = f" Manifest paths are missing: {', '.join(missing_paths)}." if missing_paths else ""
     raise RuntimeError(
-        f"No built {role} firmware found under {build_root} for {expected}. "
+        f"No built {role} firmware found in {manifest_path} for role(s) {expected}."
+        f"{detail} "
         "Run `cms BUILD` first or pass an explicit firmware image path."
     )
 
@@ -2602,12 +3397,15 @@ def _selected_firmware_sha256(
 ) -> str:
     """Hash the exact local image that will be uploaded to the Bench."""
 
-    if requested:
-        return requested
     source = image["url"]
     if source.startswith("http://") or source.startswith("https://"):
-        return fallback
-    return _sha256_file(Path(source))
+        return requested or fallback
+    actual = _sha256_file(Path(source))
+    if requested and requested.casefold() != actual:
+        raise RuntimeError(
+            f"Requested firmware SHA-256 does not match the selected image: {source}"
+        )
+    return actual
 
 
 def _sha256_file(path: Path) -> str:
@@ -2839,17 +3637,14 @@ def _print_measurement_result(
     result: MeasurementResult,
     *,
     colors: ColorFormatter | None = None,
+    show_progress: bool = True,
 ) -> None:
     colors = colors or color_formatter("never")
-    print(f"{result.measurement_id}: {colors.state(result.state)} {result.progress_percent}%")
-    if result.identity is not None:
-        print(f"run_name: {result.identity.run_name}")
-        print(f"created_at: {result.identity.created_at.isoformat()}")
-    if result.message:
-        print(result.message)
-    for artifact in result.artifacts:
-        location = artifact.url or str(artifact.path or "")
-        print(f"artifact {artifact.name}: {location}")
+    print_measurement_result(
+        result,
+        show_progress=show_progress,
+        color_mode="always" if colors.enabled else "never",
+    )
 
 
 def _print_staged_firmware(payload: dict[str, Any]) -> None:
@@ -2877,9 +3672,20 @@ def _print_staged_firmware(payload: dict[str, Any]) -> None:
 def _print_staged_firmware_variant(label: str, stage: dict[str, Any]) -> None:
     sisdk = stage.get("sisdk", {})
     if isinstance(sisdk, dict):
+        sdk_details = [str(sisdk.get("version", "")).strip()]
+        artifactory_version = str(sisdk.get("artifactory_version", "")).strip()
+        artifactory_build = str(sisdk.get("artifactory_build", "")).strip()
+        if artifactory_version or artifactory_build:
+            sdk_details.append(
+                "Artifactory "
+                f"version={artifactory_version or 'unknown'} "
+                f"build={artifactory_build or 'unknown'}"
+            )
+        commit = str(sisdk.get("commit", "")).strip()
+        if commit:
+            sdk_details.append(commit)
         print(
-            f"  {label} SiSDK: {sisdk.get('version', '')} "
-            f"{sisdk.get('commit', '')}".rstrip()
+            f"  {label} SiSDK: {'; '.join(part for part in sdk_details if part)}"
         )
     firmware = stage.get("firmware", [])
     if isinstance(firmware, list):
@@ -2920,6 +3726,7 @@ def _run_test_feature(
         upload_results_to_database=args.upload_results_to_database,
         debug_artifact_streaming=args.debug,
         custom_config_set_data=getattr(args, "custom_config_set_data", None),
+        samples=getattr(args, "samples", None) or 1,
     )
     record_last_measurement(
         args.config,
@@ -2931,7 +3738,10 @@ def _run_test_feature(
         variable_filters=variable_filters,
         endpoint=getattr(client, "base_url", ""),
     )
-    if not result.measurement_id:
+    if not result.measurement_id or result.state in {
+        MeasurementState.FAILED,
+        MeasurementState.REJECTED,
+    }:
         _print_measurement_result(result, colors=colors)
         return _measurement_exit_code(result.state)
     _record_last_measurement(args, result.measurement_id, variable_filters)
@@ -2969,7 +3779,7 @@ def _create_and_render_diff_comparison(
 
     plan_paths = [path for path in downloaded_paths if path.name == "paired_default_plan.json"]
     if len(plan_paths) != 1:
-        print("differential comparison data did not include one paired_default_plan.json", file=sys.stderr)
+        _print_cli_error("differential comparison data did not include one paired_default_plan.json")
         return CMSCLIExitCode.COMPARISON_DATA_FAILURE
     evidence_root = plan_paths[0].parent
     plan_path = evidence_root / "paired_default_plan.json"
@@ -2978,22 +3788,25 @@ def _create_and_render_diff_comparison(
     required = (plan_path, version1_root, version2_root)
     if not all(path.exists() for path in required):
         missing = ", ".join(str(path) for path in required if not path.exists())
-        print(f"differential comparison data is incomplete: missing {missing}", file=sys.stderr)
+        _print_cli_error(f"differential comparison data is incomplete: missing {missing}")
         return CMSCLIExitCode.COMPARISON_DATA_FAILURE
     try:
         pairing = pair_downloaded_differential_results(version1_root, version2_root, plan_path)
         inputs = prepare_comparison_inputs(pairing)
         report = create_diff_comparison_report(pairing, inputs)
         report_path = write_diff_comparison_report(report, evidence_root / "diff_comparison.json")
+        date =  datetime.today().strftime('%Y_%m_%d_%Hh%Mm%Ss')
         print(f"saved {report_path}")
+        excel_report_path = write_diff_excel_report(
+            report, evidence_root / f"diff_comparison_{date}.xlsx"
+        )
+        print(f"saved {excel_report_path}")
         saved_report = json.loads(report_path.read_text(encoding="utf-8"))
         print(render_diff_comparison_table(saved_report))
     except (DifferentialPairingError, ValueError, OSError) as exc:
-        print(f"differential comparison data is invalid: {exc}", file=sys.stderr)
+        _print_cli_error(f"differential comparison data is invalid: {exc}")
         return CMSCLIExitCode.COMPARISON_DATA_FAILURE
 
-    if report["diagnostics"]:
-        return CMSCLIExitCode.COMPARISON_DATA_FAILURE
     statuses = {
         metric.get("status")
         for pair in report["pairs"]
@@ -3001,6 +3814,8 @@ def _create_and_render_diff_comparison(
     }
     if ComparisonStatus.FAIL.value in statuses:
         return CMSCLIExitCode.THRESHOLD_REGRESSION
+    if report["diagnostics"]:
+        return CMSCLIExitCode.COMPARISON_DATA_FAILURE
     return CMSCLIExitCode.SUCCESS
 
 
@@ -3302,6 +4117,38 @@ def _resolve_watch_measurement_id(
     return measurement_id
 
 
+def _resolve_result_measurement_id(
+    requested_measurement_id: str,
+    *,
+    config_path: str | Path = CMS_CLIENT_CONFIG,
+) -> str:
+    """Resolve an explicit result ID or the last measurement saved by the client."""
+
+    measurement_id = requested_measurement_id.strip()
+    if measurement_id:
+        return measurement_id
+
+    config_file = Path(config_path)
+    if not config_file.is_file():
+        raise RuntimeError(
+            "cannot show the last result because the CMS client config does not exist; "
+            "submit a test first or pass --id <measurement_id>"
+        )
+    record = _read_json_file(config_file).get("last_measurement")
+    if not isinstance(record, dict) or not isinstance(record.get("measurement_id"), str):
+        raise RuntimeError(
+            "cannot show the last result because no submitted measurement is recorded; "
+            "submit a test first or pass --id <measurement_id>"
+        )
+    measurement_id = record["measurement_id"].strip()
+    if not measurement_id:
+        raise RuntimeError(
+            "cannot show the last result because the saved measurement has no ID; "
+            "pass --id <measurement_id>"
+        )
+    return measurement_id
+
+
 def _measurement_summary_key(summary: MeasurementSummary) -> tuple[Any, ...]:
     return (
         summary.state,
@@ -3315,31 +4162,16 @@ def _print_measurement_summary(
     summary: MeasurementSummary,
     *,
     colors: ColorFormatter | None = None,
+    show_header: bool = True,
+    show_failed_tests: bool = True,
 ) -> None:
     colors = colors or color_formatter("never")
-    counts = summary.counts
-    print(f"{summary.measurement_id}: {colors.state(summary.state)}")
-    print(
-        "tests: "
-        f"total={counts.total} completed={counts.completed} "
-        f"passed={colors.color(counts.passed, 'passed')} "
-        f"failed={colors.color(counts.failed, 'failed')} "
-        f"skipped={colors.color(counts.skipped, 'skipped')} "
-        f"remaining={colors.color(counts.remaining, 'running')}"
+    print_measurement_summary(
+        summary,
+        show_header=show_header,
+        show_failed_tests=show_failed_tests,
+        color_mode="always" if colors.enabled else "never",
     )
-    if summary.current_test is not None:
-        current = summary.current_test
-        print(
-            f"current: {current.ordinal}/{current.total_jobs} "
-            f"{current.feature} {current.config}"
-        )
-    if summary.failed_tests:
-        print("failed tests:")
-        for failed in summary.failed_tests:
-            print(
-                f"  {failed.ordinal}/{failed.total_jobs} "
-                f"{failed.feature} {failed.config}"
-            )
 
 
 def _print_verbose_event_page(
@@ -3373,30 +4205,58 @@ def _watch_remote_measurement(
 ) -> MeasurementWatchState:
     colors = colors or color_formatter("never")
     state = MeasurementWatchState(measurement_id, cursor=after_cursor)
-    last_summary_key: tuple[Any, ...] | None = None
+    console = create_console("always" if colors.enabled else "never")
+    renderer = TestExecutionRenderer(
+        console,
+        verbose=verbose,
+        live_progress=bool(getattr(sys.stdout, "isatty", lambda: False)()),
+    )
+    started_at = time.monotonic()
 
     def render_summary(summary: MeasurementSummary) -> None:
-        nonlocal last_summary_key
-        summary_key = _measurement_summary_key(summary)
-        if summary_key != last_summary_key:
-            _print_measurement_summary(summary, colors=colors)
-            last_summary_key = summary_key
-
-    def render_truncation(oldest_retained_cursor: EventCursor) -> None:
-        print(
-            colors.color("warning:", "warning")
-            + " verbose console output was truncated; "
-            f"continuing from cursor {oldest_retained_cursor.value}"
+        renderer.render_summary(
+            summary,
+            elapsed_seconds=_measurement_elapsed_seconds(summary, started_at),
         )
 
-    return watch_measurement(
-        client,
-        state,
-        poll_interval_s=poll_interval_s,
-        on_summary=render_summary,
-        on_events=(lambda page: _print_verbose_event_page(page, colors=colors)) if verbose else None,
-        on_truncation=render_truncation,
+    def render_truncation(oldest_retained_cursor: EventCursor) -> None:
+        renderer.render_truncation(oldest_retained_cursor.value)
+
+    renderer.start()
+    try:
+        watched = watch_measurement(
+            client,
+            state,
+            poll_interval_s=poll_interval_s,
+            on_summary=render_summary,
+            on_events=renderer.render_events,
+            on_truncation=render_truncation,
+        )
+    finally:
+        renderer.stop()
+    final_summary = watched.summary
+    renderer.print_final_summary(
+        elapsed_seconds=(
+            _measurement_elapsed_seconds(final_summary, started_at)
+            if final_summary is not None
+            else time.monotonic() - started_at
+        )
     )
+    return watched
+
+
+def _measurement_elapsed_seconds(
+    summary: MeasurementSummary,
+    watch_started_at: float,
+) -> float:
+    created_at = summary.identity.created_at if summary.identity is not None else None
+    if created_at is None:
+        return time.monotonic() - watch_started_at
+    now = datetime.now(created_at.tzinfo) if created_at.tzinfo is not None else datetime.now()
+    try:
+        return max(0.0, (now - created_at).total_seconds())
+    except TypeError:
+        return time.monotonic() - watch_started_at
 
 
 if __name__ == "__main__":
