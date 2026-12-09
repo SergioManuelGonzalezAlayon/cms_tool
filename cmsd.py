@@ -11,6 +11,7 @@ import base64
 import argparse
 import errno
 import filecmp
+import importlib.util
 import json
 import os
 import platform
@@ -119,6 +120,10 @@ LIVE_RUNTIME_ARTIFACT_NAMES = frozenset(
         "test_stderr.log",
     }
 )
+
+
+class BenchConfigGenerationBusyError(RuntimeError):
+    """Raised when a config matrix cannot be regenerated during bench work."""
 
 
 def _should_upload_results_to_database(mode: MeasurementMode | str) -> bool:
@@ -849,6 +854,7 @@ class CMSDaemon:
     def __init__(self, config: DaemonConfig | None = None):
         self.config = config or DaemonConfig()
         self.active_measurement_id: str | None = None
+        self._config_generation_lock = threading.Lock()
         self._status_persistence_enabled = False
         self._status_started_at = datetime.now(timezone.utc).isoformat()
         self.files = self._daemon_files()
@@ -1099,6 +1105,70 @@ class CMSDaemon:
         """Return the daemon-authoritative active measurement, if any."""
 
         return self.active_measurement_id
+
+    def generate_full_sweep_configs(self, full_sweep_steps: int) -> dict[str, Any]:
+        """Regenerate the Bench-local full-sweep matrices using the requested step count."""
+
+        if type(full_sweep_steps) is not int or full_sweep_steps < 1:
+            raise ValueError("full_sweep_steps must be a positive integer")
+
+        with self._config_generation_lock:
+            if self.active_measurement_id is not None:
+                raise BenchConfigGenerationBusyError(
+                    "cannot regenerate full-sweep configs while measurement "
+                    f"{self.active_measurement_id} is active"
+                )
+            if self.bench is not None and self.bench.state in {
+                BenchState.BUSY,
+                BenchState.TESTING,
+            }:
+                raise BenchConfigGenerationBusyError(
+                    "cannot regenerate full-sweep configs while the Bench is "
+                    f"{self.bench.state.value}"
+                )
+
+            repo_root = Path(__file__).resolve().parent
+            config_root = repo_root / "tests" / "configs" / "ble"
+            manager_path = repo_root / "tests" / "configs" / "config_manager.py"
+            if not config_root.is_dir():
+                raise FileNotFoundError(f"BLE config directory does not exist: {config_root}")
+            if not manager_path.is_file():
+                raise FileNotFoundError(f"config manager does not exist: {manager_path}")
+
+            spec = importlib.util.spec_from_file_location(
+                "_cms_bench_config_manager",
+                manager_path,
+            )
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"cannot load config manager: {manager_path}")
+            config_manager = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(config_manager)
+
+            parameter_files = config_manager.discover_parameter_files(config_root)
+            if not parameter_files:
+                raise RuntimeError(f"no BLE parameter files found under {config_root}")
+
+            features = []
+            for parameter_file in parameter_files:
+                summary = config_manager.generate_config_matrix(
+                    parameter_file.parent,
+                    modes={"full_sweep"},
+                    full_sweep_steps=full_sweep_steps,
+                )
+                features.append(
+                    {
+                        "feature": parameter_file.parent.name,
+                        "full_sweep_count": summary["full_sweep_count"],
+                    }
+                )
+
+            return {
+                "full_sweep_steps": full_sweep_steps,
+                "features": features,
+                "total_full_sweep_count": sum(
+                    item["full_sweep_count"] for item in features
+                ),
+            }
 
     def get_measurement_summary(self, measurement_id: str) -> MeasurementSummary:
         """Reconstruct concise job state from the runtime plan and result log."""
@@ -1459,8 +1529,9 @@ class CMSDaemon:
     def measurement_accept(self, request: MeasurementRequest) -> dict[str, Any]:
         """Stage the current measurement request without launching execution."""
 
-        self.active_measurement_id = request.request_id
-        self._write_status_snapshot("running")
+        with self._config_generation_lock:
+            self.active_measurement_id = request.request_id
+            self._write_status_snapshot("running")
         if request.debug_artifact_streaming:
             self.debug_artifact_measurements.add(request.request_id)
         self.cancellation_events.setdefault(request.request_id, threading.Event())
@@ -1945,26 +2016,32 @@ class CMSDaemon:
             message="test accepted",
             identity=identity,
         )
-        self.measurements[request.request_id] = started
-        self.active_measurement_id = request.request_id
-        self._write_status_snapshot("running")
-        self.cancellation_events[request.request_id] = threading.Event()
-        thread = threading.Thread(
-            target=self.execute_measurement,
-            args=(request,),
-            kwargs={
-                "staged_runtime_dir": (
-                    differential_staging.runtime_dir
-                    if differential_staging is not None
-                    else self.last_firmware_runtime_dir
-                ),
-                "differential_staging": differential_staging,
-                "identity_assigned": True,
-                "hardware_readiness_verified": True,
-            },
-            daemon=True,
-        )
-        thread.start()
+        with self._config_generation_lock:
+            if self.active_measurement_id is not None:
+                return _staged_test_failure(
+                    "bench already has an active measurement: "
+                    f"{self.active_measurement_id}"
+                )
+            self.measurements[request.request_id] = started
+            self.active_measurement_id = request.request_id
+            self._write_status_snapshot("running")
+            self.cancellation_events[request.request_id] = threading.Event()
+            thread = threading.Thread(
+                target=self.execute_measurement,
+                args=(request,),
+                kwargs={
+                    "staged_runtime_dir": (
+                        differential_staging.runtime_dir
+                        if differential_staging is not None
+                        else self.last_firmware_runtime_dir
+                    ),
+                    "differential_staging": differential_staging,
+                    "identity_assigned": True,
+                    "hardware_readiness_verified": True,
+                },
+                daemon=True,
+            )
+            thread.start()
         return started
 
     def build_session(self, request: MeasurementRequest, runtime_dir: Path) -> BenchSession:
@@ -2574,6 +2651,33 @@ class CMSDaemon:
                 debug_artifact_streaming=bool(request.get("debug_artifact_streaming", False)),
             )
             return measurement_result_to_dict(result)
+
+        @app.post("/configs/full-sweep/generate")
+        def generate_full_sweep_configs(request: dict[str, Any]) -> dict[str, Any]:
+            full_sweep_steps = request.get("full_sweep_steps")
+            if type(full_sweep_steps) is not int or full_sweep_steps < 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "invalid_full_sweep_steps",
+                        "message": "full_sweep_steps must be a positive integer",
+                    },
+                )
+            try:
+                return self.generate_full_sweep_configs(full_sweep_steps)
+            except BenchConfigGenerationBusyError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "bench_busy", "message": str(exc)},
+                ) from exc
+            except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail={
+                        "code": "config_generation_failed",
+                        "message": str(exc),
+                    },
+                ) from exc
 
         @app.get("/measurement/active")
         def active_measurement(
