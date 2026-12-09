@@ -321,7 +321,19 @@ def write_generated_config(config: dict, output_path: Path) -> bool:
     return True
 
 
-def generate_config_matrix(config_dir: Path, *, modes: set[str]) -> dict:
+def generate_config_matrix(
+    config_dir: Path,
+    *,
+    modes: set[str],
+    full_sweep_steps: int | None = None,
+) -> dict:
+    if full_sweep_steps is not None and (
+        type(full_sweep_steps) is not int or full_sweep_steps < 1
+    ):
+        raise ValueError("full_sweep_steps must be a positive integer")
+    if full_sweep_steps is not None and "full_sweep" not in modes:
+        raise ValueError("full_sweep_steps requires full_sweep generation")
+
     parameter_file = config_dir / "parameters.json"
     if not parameter_file.exists():
         raise FileNotFoundError(f"Missing parameter file: {parameter_file}")
@@ -352,11 +364,15 @@ def generate_config_matrix(config_dir: Path, *, modes: set[str]) -> dict:
     full_sweep_count = 0
     full_sweep = analyses.get("full_sweep", {})
     if "full_sweep" in modes and full_sweep.get("enabled"):
+        sweep_steps = full_sweep_steps if full_sweep_steps is not None else steps
         sweep_dir = (config_dir / full_sweep.get("output_dir", "full_sweep")).resolve()
         sweep_dir.mkdir(parents=True, exist_ok=True)
         cleanup_json_outputs(sweep_dir, set())
         ordered_parameters = [parameter_map[name] for name in full_sweep["name_order"]]
-        ordered_points = [points_for(parameter, steps, include_default=True) for parameter in ordered_parameters]
+        ordered_points = [
+            points_for(parameter, sweep_steps, include_default=True)
+            for parameter in ordered_parameters
+        ]
         if full_sweep.get("partition_by"):
             for partition_dir_name in full_sweep.get("partition_dirs", {}).values():
                 partition_dir = sweep_dir / partition_dir_name
@@ -431,7 +447,33 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="both",
         help="Which config subset to operate on. Defaults to both.",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--full-sweep-steps",
+        type=_positive_int_argument,
+        default=None,
+        metavar="K",
+        help=(
+            "override the step count from parameters.json for full-sweep generation only; "
+            "does not change one_factor generation or parameters.json"
+        ),
+    )
+    parsed = parser.parse_args(argv)
+    if parsed.full_sweep_steps is not None:
+        if parsed.action == "clean":
+            parser.error("--full-sweep-steps can only be used with generate or rebuild")
+        if parsed.mode == "one_factor":
+            parser.error("--full-sweep-steps requires --mode full_sweep or both")
+    return parsed
+
+
+def _positive_int_argument(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -460,7 +502,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if parsed.action in {"generate", "rebuild"}:
         for parameter_file in unique_parameter_files:
-            summary = generate_config_matrix(parameter_file.parent, modes=modes)
+            summary = generate_config_matrix(
+                parameter_file.parent,
+                modes=modes,
+                full_sweep_steps=parsed.full_sweep_steps,
+            )
             total_one_factor += summary["one_factor_count"]
             total_full_sweep += summary["full_sweep_count"]
             print(

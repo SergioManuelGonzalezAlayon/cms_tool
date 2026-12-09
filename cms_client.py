@@ -651,6 +651,16 @@ class CMSClient:
         """Return test modes and features advertised by the bench."""
         return self._request_json("GET", "/tests")
 
+    def generate_full_sweep_configs(self, steps: int) -> dict[str, Any]:
+        """Regenerate the selected bench's full-sweep config matrices."""
+        if type(steps) is not int or steps < 1:
+            raise ValueError("full_sweep_steps must be a positive integer")
+        return self._request_json(
+            "POST",
+            "/configs/full-sweep/generate",
+            {"full_sweep_steps": steps},
+        )
+
     def submit_measurement(self, request: MeasurementRequest) -> MeasurementResult:
         """Send one measurement request to the daemon and receive an accepted/busy reply."""
         payload = self._request_json("POST", "/measurement", measurement_request_to_dict(request))
@@ -1364,6 +1374,13 @@ def _non_negative_int(value: str) -> int:
     return parsed
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("value must be a positive integer")
+    return parsed
+
+
 def _non_negative_float(value: str) -> float:
     parsed = float(value)
     if parsed < 0:
@@ -1472,6 +1489,27 @@ def build_cli_parser() -> argparse.ArgumentParser:
     _add_color_argument(status)
     tests = subparsers.add_parser("tests", aliases=["TESTS"], help="list test modes and features")
     _add_color_argument(tests)
+    config = subparsers.add_parser(
+        "config",
+        aliases=["CONFIG"],
+        help="generate CMS Bench full-sweep configs",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Example:\n"
+            "  cms CONFIG --full-sweep-steps 10\n"
+            "  cms CONFIG --full-sweep-steps 10 --bench-id cms-bench-001\n\n"
+            "This regenerates full-sweep config matrices on the selected bench."
+        ),
+    )
+    _add_color_argument(config)
+    _add_bench_endpoint_arguments(config)
+    config.add_argument(
+        "--full-sweep-steps",
+        required=True,
+        type=_positive_int,
+        metavar="K",
+        help="number of generated values per full-sweep parameter (positive integer)",
+    )
     exit_codes = subparsers.add_parser(
         "exit_codes",
         aliases=["EXIT_CODES"],
@@ -2106,6 +2144,7 @@ def _main(argv: list[str] | None = None) -> int:
     uses_resolved_endpoint = (
         args.command == "health"
         or args.command in {"send_fw", "SEND_FW", "test", "TEST", "custom", "CUSTOM"}
+        or args.command in {"config", "CONFIG"}
         or args.command in {"build", "BUILD"}
     )
     if uses_resolved_endpoint:
@@ -2148,6 +2187,15 @@ def _main(argv: list[str] | None = None) -> int:
     if args.command in {"tests", "TESTS"}:
         payload = client.list_tests()
         print_test_catalog(payload, color_mode=args.color)
+        return CMSCLIExitCode.SUCCESS
+
+    if args.command in {"config", "CONFIG"}:
+        _print_explicit_endpoint_selection(args, client)
+        payload = client.generate_full_sweep_configs(args.full_sweep_steps)
+        print(f"full_sweep_steps: {payload['full_sweep_steps']}")
+        for feature in payload["features"]:
+            print(f"{feature['feature']}: {feature['full_sweep_count']}")
+        print(f"total_full_sweep_count: {payload['total_full_sweep_count']}")
         return CMSCLIExitCode.SUCCESS
 
     if args.command in {"exit_codes", "EXIT_CODES"}:

@@ -332,6 +332,22 @@ config before starting pytest. If the config is missing, malformed, outside the
 feature directory, or hash-mismatched, the run is rejected before hardware
 execution.
 
+### Regenerate Bench Full-Sweep Configs
+
+Use `CONFIG` to set the number of generated values per parameter in the
+selected CMS Bench's full-sweep matrices:
+
+```text
+cms CONFIG --full-sweep-steps 10
+cms CONFIG --full-sweep-steps 10 --bench-id cms-bench-001
+```
+
+The command asks the selected Bench to regenerate full-sweep configs for each
+feature from that Bench's own `parameters.json` files, then prints the generated
+count for each feature and the total. It changes generated files on the Bench;
+it does not change `parameters.json` or configs in the CMS Client's checkout.
+The Bench rejects regeneration while a measurement is active.
+
 ### Run A Variable-Filtered Generated Campaign
 
 Use this when the bench should execute every generated config that matches a

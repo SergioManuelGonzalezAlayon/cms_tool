@@ -44,15 +44,32 @@ def test_database_upload_policy_excludes_differential_and_debug_modes():
 
 
 def test_staged_executions_get_unique_daemon_identities(monkeypatch):
-    monkeypatch.setattr("cmsd.threading.Thread", _DormantThread)
     daemon = CMSDaemon()
     daemon.last_firmware_request = _staged_request()
+
+    class CompletingThread(_DormantThread):
+        def start(self):
+            self.kwargs["target"](
+                *self.kwargs.get("args", ()),
+                **self.kwargs.get("kwargs", {}),
+            )
+
+    def complete_measurement(request, **_kwargs):
+        result = daemon.measurements[request.request_id]
+        result.state = MeasurementState.PASSED
+        result.finished_at = result.started_at
+        daemon.active_measurement_id = None
+
+    monkeypatch.setattr("cmsd.threading.Thread", CompletingThread)
+    monkeypatch.setattr(daemon, "execute_measurement", complete_measurement)
 
     first = daemon.start_staged_test(
         mode=MeasurementMode.DEFAULT.value,
         feature="beacon",
         run_name="Nightly Beacon Run",
     )
+    assert first.state is MeasurementState.PASSED
+
     second = daemon.start_staged_test(
         mode=MeasurementMode.DEFAULT.value,
         feature="beacon",
