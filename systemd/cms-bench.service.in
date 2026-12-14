@@ -1,0 +1,22 @@
+# Managed by scripts/install_cms_bench_service.sh.
+[Unit]
+Description=Current Measurement System CMS Bench daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@CMS_SERVICE_ACCOUNT@
+Group=@CMS_SERVICE_GROUP@
+WorkingDirectory=@CMS_REPO@
+Environment="HOME=@CMS_SERVICE_HOME@"
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=@CMS_REPO@/.venv/bin/python @CMS_REPO@/cmsd.py serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

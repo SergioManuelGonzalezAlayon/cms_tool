@@ -1,5 +1,5 @@
-[windows]
-set shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
+# Use the Windows-only legacy setting so older Linux Just versions can parse this file.
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 
 default:
     @just --list
@@ -20,11 +20,56 @@ test-datalake-tenant-key:
 bench-provision:
     #!/usr/bin/env bash
     set -Eeuo pipefail
-    : "${CMS_BENCH_ID:?Set CMS_BENCH_ID to the reserved bench hostname, for example cms-bench-001}"
-    args=(--bench-id "$CMS_BENCH_ID")
+    bench_id="${CMS_BENCH_ID:-$(hostnamectl --static 2>/dev/null || hostname)}"
+    args=(--bench-id "$bench_id")
     if [[ -n "${CMS_COMMANDER_ARCHIVE:-}" ]]; then args+=(--commander-archive "$CMS_COMMANDER_ARCHIVE"); fi
     if [[ -n "${CMS_JLINK_RULES:-}" ]]; then args+=(--jlink-rules "$CMS_JLINK_RULES"); fi
     sudo bash scripts/provision_cms_bench.sh "${args[@]}"
+
+# Install only the CMS Bench systemd service. This does not run host provisioning
+# or configure cms_bench_runtime.json; cmsd.py uses its own defaults and config.
+bench-service-install:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    uv sync --frozen --project "$PWD"
+    sudo bash scripts/install_cms_bench_service.sh \
+        --repo "$PWD"
+
+# Show the CMS Bench systemd unit and its current state.
+bench-service-status:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    sudo systemctl status cms-bench.service --no-pager
+
+# Start the CMS Bench daemon.
+bench-service-start:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    sudo systemctl start cms-bench.service
+
+# Stop the CMS Bench daemon.
+bench-service-stop:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    sudo systemctl stop cms-bench.service
+
+# Restart the CMS Bench daemon.
+bench-service-restart:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    sudo systemctl restart cms-bench.service
+
+# Show the most recent CMS Bench service logs.
+bench-service-logs:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    sudo journalctl --unit cms-bench.service --lines 100 --no-pager
+
+# Follow CMS Bench service logs as they are written.
+bench-service-follow-logs:
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    sudo journalctl --unit cms-bench.service --follow
 
 # Enable the repository's tracked Git hooks for this checkout.
 install-hooks:
