@@ -12,7 +12,7 @@ The guides below are the operational documentation. Use this README for orientat
 | --- | --- |
 | [CMS Client](docs/cms_client.md) | Select a bench, build and stage firmware, run or monitor measurements, and download artifacts. |
 | [CMS Bench](docs/cms_bench.md) | Configure the hardware-facing bench, understand measurement execution, and inspect results and artifacts. |
-| [CMS Daemon](docs/cms_daemon.md) | Start, inspect, stop, and restart the service running on a bench. |
+| [Bench bring-up](docs/bench_brinup_confluence.md) | Follow the current host setup steps and recovery guidance for a Raspberry Pi bench. |
 
 ## Requirements
 
@@ -29,6 +29,55 @@ uv sync
 ```
 
 Local configuration is based on the `dev_config.json.template`, `cms_client_config.json.template`, and `cms_bench_runtime.json.template` files. Follow the relevant CMS guide for which configuration belongs on each machine.
+
+## Run CMS tasks with Just
+
+Run these commands from the repository root. Use the normal bench operator
+account; recipes invoke `sudo` where system changes are needed. Do not run
+`sudo just`, because the service installer detects the account that invoked
+`sudo`.
+
+Run `just` to list all available recipes.
+
+### Bench host provisioning
+
+For host setup steps described in the [Bench Bring-up Confluence guide](docs/bench_brinup_confluence.md), set the reserved bench hostname and run:
+
+```sh
+export CMS_BENCH_ID=cms-bench-002
+just bench-provision
+```
+
+Replace `cms-bench-002` with this bench's reserved hostname. This recipe runs
+the host provisioning script. It is separate from systemd service installation
+and is not required just to install the CMS Bench service. The guide covers
+manual prerequisites and recovery when a host setup step fails.
+
+### CMS Bench systemd service
+
+Install, enable, and start the service with:
+
+```sh
+just bench-service-install
+```
+
+This syncs the locked Python environment and installs a systemd unit that runs
+`cmsd.py serve` at boot. It does not run host provisioning or create or edit
+`cms_bench_runtime.json`; `cmsd.py` reads that bench-local configuration on its
+own.
+
+Use these recipes to inspect and control the service:
+
+| Task | Command |
+| --- | --- |
+| Show status | `just bench-service-status` |
+| Start | `just bench-service-start` |
+| Stop | `just bench-service-stop` |
+| Restart | `just bench-service-restart` |
+| Show recent logs | `just bench-service-logs` |
+| Follow live logs | `just bench-service-follow-logs` |
+
+If provisioning or service setup fails, start with the [Bench Bring-up Confluence guide](docs/bench_brinup_confluence.md) for prerequisites and recovery steps. For daemon behavior and bench configuration, see the [CMS Bench guide](docs/cms_bench.md).
 
 ## Run tests
 
