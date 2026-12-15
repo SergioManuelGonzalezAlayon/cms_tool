@@ -12,6 +12,7 @@ WorkingDirectory=@CMS_REPO@
 Environment="HOME=@CMS_SERVICE_HOME@"
 Environment="PATH=/usr/local/bin:/usr/bin:/bin"
 Environment="PYTHONUNBUFFERED=1"
+Environment="DATALAKE_ENV=dev"
 ExecStart=@CMS_REPO@/.venv/bin/python @CMS_REPO@/cmsd.py serve
 Restart=on-failure
 RestartSec=5

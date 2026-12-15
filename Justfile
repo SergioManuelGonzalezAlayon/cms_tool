@@ -75,22 +75,26 @@ bench-service-follow-logs:
 install-hooks:
     git config core.hooksPath .githooks
 
+# Install a thin global command that delegates to this checkout's uv environment.
+cms-install:
+    uv tool install --editable --force --no-deps .
+
 # Build, stage, and run normal then differential beacon measurements through
-# the configured CMS bench. Each command is a PowerShell invocation.
+# the configured CMS bench.
 run-test-normal:
-    uv run python .\cms_client.py health
-    uv run python .\cms_client.py BUILD
-    uv run python .\cms_client.py SEND_FW
-    uv run python .\cms_client.py TEST --mode default --feature beacon --verbose
+    uv run --project . cms health
+    uv run --project . cms BUILD
+    uv run --project . cms SEND_FW
+    uv run --project . cms TEST --mode default --feature beacon --verbose
 
 run-test-custom:
-    uv run python .\cms_client.py health
-    uv run python .\cms_client.py BUILD
-    uv run python .\cms_client.py SEND_FW
-    uv run python .\cms_client.py TEST --mode default --feature beacon --config-name custom --verbose
+    uv run --project . cms health
+    uv run --project . cms BUILD
+    uv run --project . cms SEND_FW
+    uv run --project . cms TEST --mode default --feature beacon --config-name custom --verbose
     
 run-test-diff:
-    uv run python .\cms_client.py health    
-    uv run python .\cms_client.py BUILD --diff
-    uv run python .\cms_client.py SEND_FW --diff
-    uv run python .\cms_client.py TEST --mode diff --feature beacon --verbose
+    uv run --project . cms health
+    uv run --project . cms BUILD --diff
+    uv run --project . cms SEND_FW --diff
+    uv run --project . cms TEST --mode diff --feature beacon --verbose

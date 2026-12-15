@@ -63,6 +63,43 @@ The bench state model is deliberately small: `offline`, `idle`, `busy`,
 measurement moves through `testing`; health reporting exposes `busy` when the
 bench is not available for another run.
 
+## Install And Operate The Bench Service
+
+The systemd installer manages the daemon service; host provisioning and
+bench-specific configuration are separate operations. From the repository
+checkout on the Raspberry Pi, run the recipes with Just:
+
+```bash
+just bench-provision
+just bench-service-install
+just bench-service-status
+```
+
+`bench-provision` prepares the installed Raspberry Pi OS host and takes its
+bench identity from `CMS_BENCH_ID` or the existing hostname. Initial Commander
+installation may also need `CMS_COMMANDER_ARCHIVE`; a supported J-Link rules
+file can be supplied through `CMS_JLINK_RULES`. Provisioning does not install
+or start CMS. `bench-service-install` syncs the locked Python environment and
+installs/enables `cms-bench.service`; the installer uses the non-root account
+that invoked it through `sudo` and starts the daemon at boot. It does not
+provision the host or edit `cms_bench_runtime.json`.
+
+Use these recipes for service recovery and logs:
+
+```bash
+just bench-service-start
+just bench-service-stop
+just bench-service-restart
+just bench-service-logs
+just bench-service-follow-logs
+```
+
+The unit runs `cmsd.py serve` in the foreground from this checkout. Inspect
+health remotely with `cms health`; inspect local startup and runtime errors with
+`just bench-service-logs`. Reinstall after moving the checkout, since the unit
+records its absolute path. These service recipes and the systemd installer have
+not yet been verified on a physical bench.
+
 ## Runtime Configuration
 
 `cms_bench_runtime.json` is persistent, local bench configuration. It identifies
@@ -70,22 +107,19 @@ the physical bench and maps the host-visible resources needed to run tests:
 
 ### Daemon Environment
 
-The current Datalake tenant key is for the `dev` environment. The Datalake
-client defaults to `prod` when `DATALAKE_ENV` is unset, so the CMS daemon and
-its child test processes must receive `DATALAKE_ENV=dev`.
+The systemd unit sets `DATALAKE_ENV=dev` for the daemon and its child test
+processes. This selects the environment for the current Datalake tenant key;
+the Datalake client otherwise defaults to `prod` when the variable is unset.
+Re-run `just bench-service-install` after updating the checkout so the installer
+reloads and restarts the service with the updated unit. Systemd does not read
+the service account's shell startup files.
 
-When the CMS daemon is later managed by systemd as `admin`, configure this in
-the service environment, using `Environment=` or an `EnvironmentFile=`. Do not
-rely on `admin`'s `.bashrc`; systemd services do not source shell startup files.
-A future `scripts/setup_env_vars.py` should configure the environment file read
-by the service. Setting `os.environ` in a standalone Python process would not
-change the systemd service environment.
-
-The daemon bounds each orchestrator execution to five minutes by default. Set
-`CMSD_EXECUTION_TIMEOUT_S` when starting `cmsd.py` to allow a longer campaign;
-for example, use `CMSD_EXECUTION_TIMEOUT_S=3600` for a one-hour limit. A timeout
-terminates the managed process tree and records `process_timed_out` in the
-measurement's RAM-backed event stream.
+The daemon applies the execution timeout configured by
+`CMSD_EXECUTION_TIMEOUT_S` (see `DEFAULT_EXECUTION_TIMEOUT_S` in `cmsd.py` for
+the current default). Set it in the daemon's service environment to change the
+limit; for example, `3600` allows one hour. A timeout terminates the managed
+process tree and records `process_timed_out` in the measurement's RAM-backed
+event stream.
 
 Cancellation is cooperative at the daemon boundary and forceful at the process
 boundary. The cancel route first records `cancellation requested`; the active

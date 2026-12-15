@@ -33,6 +33,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Callable
 from tqdm import tqdm
+from rich_argparse import RawDescriptionRichHelpFormatter
 
 from cms_colors import COLOR_CHOICES, ColorFormatter, color_formatter, state_role
 from cms_output import (
@@ -1400,6 +1401,10 @@ class CMSCLIArgumentParser(argparse.ArgumentParser):
 
     command_names: tuple[str, ...] = ()
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("formatter_class", RawDescriptionRichHelpFormatter)
+        super().__init__(*args, **kwargs)
+
     def error(self, message: str) -> None:
         prefix = "argument command: invalid choice: "
         if message.startswith(prefix):
@@ -1422,8 +1427,13 @@ class CMSCLIArgumentParser(argparse.ArgumentParser):
 def build_cli_parser() -> argparse.ArgumentParser:
     parser = CMSCLIArgumentParser(
         prog="cms",
-        description="CMS bench client",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "CMS Client\n"
+            "   The Current Measurement System(CMS) Tool client that builds the\n" \
+            "   required firmware for Power Profiling. Its the main interface  \n" \
+            "   between the CMS Bench and the user.\n"                             \
+            "\n"
+        ),
         epilog=(
             "Normal workflow:\n"
             "  1. cms health\n"
@@ -1458,12 +1468,17 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="color human output: auto, always, or never",
     )
 
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        title="Commands",
+        metavar="COMMAND",
+        dest="command",
+        required=True,
+        parser_class=CMSCLIArgumentParser,
+    )
     health = subparsers.add_parser(
         "health",
         aliases=["HEALTH"],
         help="show daemon and bench health",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Endpoint selection:\n"
             "  With no endpoint option, use the default daemon configuration.\n"
@@ -1493,7 +1508,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "config",
         aliases=["CONFIG"],
         help="generate CMS Bench full-sweep configs",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
             "  cms CONFIG --full-sweep-steps 10\n"
@@ -1514,7 +1528,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "exit_codes",
         aliases=["EXIT_CODES"],
         help="document stable CLI exit codes",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
             "  cms EXIT_CODES\n\n"
@@ -1527,7 +1540,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "troubleshoot",
         aliases=["TROUBLESHOOT"],
         help="print troubleshooting guidance for common CMS Client failures",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Topics:\n"
             "  health\n"
@@ -1564,7 +1576,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "build",
         aliases=["BUILD"],
         help="build local firmware with SLC config",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
             "  cms BUILD\n\n"
@@ -1613,7 +1624,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "send_fw",
         aliases=["SEND_FW"],
         help="send firmware and metadata to the bench",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  cms SEND_FW\n"
@@ -1666,7 +1676,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "staged",
         aliases=["STAGED"],
         help="show the current normal and differential firmware stages",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Read-only view:\n"
             "  cms STAGED\n\n"
@@ -1680,7 +1689,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "test",
         aliases=["TEST"],
         help="run a remote test with staged firmware",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
             "  cms TEST --mode default --feature beacon --config-name default --preview\n"
@@ -1781,7 +1789,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "custom",
         aliases=["CUSTOM"],
         help="run a feature's custom.json or a validated set of custom configs",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
             "  cms CUSTOM --feature beacon --set advertiser.interval=100\n"
@@ -1845,7 +1852,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
     measurement = subparsers.add_parser(
         "measurement",
         help="show measurement status",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
             "  cms measurement <measurement_id>\n\n"
@@ -1860,7 +1866,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "result",
         aliases=["RESULT"],
         help="show the concise result summary for a measurement",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  cms RESULT --summary\n"
@@ -1895,7 +1900,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "watch",
         aliases=["WATCH"],
         help="attach to an active or explicit measurement",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  cms WATCH\n"
@@ -1940,7 +1944,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "cancel",
         aliases=["CANCEL"],
         help="cancel the active test",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
             "  cms CANCEL\n\n"
@@ -1956,7 +1959,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "artifacts",
         aliases=["ARTIFACTS"],
         help="list or download artifacts from the CMS Bench",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
             "  cms ARTIFACTS <measurement_id> --out-dir artifacts\n"
@@ -2019,7 +2021,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "failed",
         aliases=["FAILED"],
         help="show failed test identities and rerun commands",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
             "  cms FAILED <measurement_id>\n"
@@ -2043,7 +2044,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "recipes",
         aliases=["RECIPES"],
         help="print copy/paste recipes for common CMS workflows",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Focused workflows:\n"
             "  default config\n"

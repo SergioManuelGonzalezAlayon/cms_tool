@@ -194,7 +194,10 @@ def test_documented_cms_commands_parse_successfully():
             .replace("<name>", "default")
         )
         argv = shlex.split(normalized)[1:]
-        parser.parse_args(argv)
+        try:
+            parser.parse_args(argv)
+        except SystemExit as exc:
+            assert exc.code == 0, f"documented command failed to parse: {command}"
 
 
 def test_variable_filter_docs_use_declared_beacon_parameter_spelling():

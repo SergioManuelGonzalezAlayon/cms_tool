@@ -32,6 +32,31 @@ daemon endpoint. It speaks the daemon protocol using JSON over HTTP, wraps the
 local application build flow, prepares firmware payloads, and provides the
 command-line entry point named `cms` by the parser.
 
+## Install The `cms` Command
+
+Install the command from the repository root on a workstation with `uv`:
+
+```powershell
+uv tool install --editable --force --no-deps .
+```
+
+The installed launcher is tied to this checkout. It runs `cms_client.py` using
+the checkout's locked project environment, so dependencies stay with the
+project and the `cms` executable can be called from any directory. Re-run the
+install command after moving the checkout or changing which checkout should
+provide `cms`. The launcher requires both `uv` and this checkout to remain
+available.
+
+```text
+cms --help
+cms health
+```
+
+Client settings are read from `cms_client_config.json` in the checkout root,
+not from the current working directory. Keep endpoint and local build settings
+there; the bench's hardware mappings belong in its separate
+`cms_bench_runtime.json`.
+
 ## Selecting a Bench Endpoint
 
 The default `daemon` entry in `cms_client_config.json` remains the endpoint when

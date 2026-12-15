@@ -22,14 +22,27 @@ dependencies = [
   "pytest>=9",
   "power-profiling-tools-val",
   "rich>=14.1.0",
+  "rich-argparse>=1.7.0",
   "fastapi>=0.115",
   "uvicorn>=0.30",
   "silabs-datalake-client",
   "tqdm>=4.70.1",
 ]
 
+[project.scripts]
+cms = "cms_launcher:main"
+
 [tool.setuptools]
-packages = []
+packages = ["apps", "utils"]
+py-modules = [
+  "cms_launcher",
+  "cms_client",
+  "cms_colors",
+  "cms_output",
+  "cms_diff_comparison",
+  "cms_protocol",
+  "cms_variable_filters",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
