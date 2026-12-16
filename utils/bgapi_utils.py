@@ -452,6 +452,15 @@ def open_dev(dev):
         log.exception("Failed to open/reset BGAPI device")
         raise
 
+def bgapi_event_queue_flush(dev) -> int:
+    """Discard BGAPI events already buffered by BGLib."""
+    events = dev.get_events(timeout=0)
+    if not events:
+        return 0
+
+    names = [f"{evt._class_name}.{evt._msg_name}" for evt in events]
+    log.info("Discarded %d queued BGAPI event(s): %s", len(events), ", ".join(names))
+    return len(events)
 
 def bgapi_check_event(dev,
                       event_class,

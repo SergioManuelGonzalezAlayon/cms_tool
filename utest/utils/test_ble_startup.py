@@ -20,9 +20,14 @@ def _device(calls=None) -> SimpleNamespace:
     def record(name):
         return lambda: calls.append(name)
 
+    def get_events(timeout=0):
+        calls.append(("get_events", timeout))
+        return []
+
     return SimpleNamespace(
         open=record("open"),
         close=record("close"),
+        get_events=get_events,
         bt=SimpleNamespace(
             system=SimpleNamespace(
                 hello=lambda: calls.append("hello") or SimpleNamespace(result=0),
@@ -84,6 +89,7 @@ def test_open_ble_dev_wakes_before_open_and_accepts_missing_awake_event(monkeypa
     assert calls == [
         "wake",
         "open",
+        ("get_events", 0),
         ("wait", "system", "awake"),
         "hello",
         "reboot",
@@ -118,6 +124,7 @@ def test_open_ble_dev_retries_with_cleanup_and_probes_after_boot(monkeypatch):
     assert calls == [
         "wake",
         "open",
+        ("get_events", 0),
         ("wait", "system", "awake"),
         "hello",
         "reboot",
@@ -125,6 +132,7 @@ def test_open_ble_dev_retries_with_cleanup_and_probes_after_boot(monkeypatch):
         "close",
         "wake",
         "open",
+        ("get_events", 0),
         ("wait", "system", "awake"),
         "hello",
         "reboot",
@@ -146,6 +154,7 @@ def test_open_ble_dev_reboots_tester_and_probes_after_boot(monkeypatch):
 
     assert calls == [
         "open",
+        ("get_events", 0),
         "hello",
         "reboot",
         ("wait", "system", "boot"),

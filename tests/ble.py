@@ -67,6 +67,8 @@ def open_ble_dev(dev,
                 wakeUp.setDUTAwake()
 
             dev.open()
+            bgapi_event_queue_flush(dev)
+
             if wakeUp is not None:
                 try:
                     bgapi_check_event(
