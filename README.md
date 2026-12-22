@@ -14,6 +14,8 @@ The guides below are the operational documentation. Use this README for orientat
 | [CMS Bench](docs/cms_bench.md) | Configure the hardware-facing bench, understand measurement execution, and inspect results and artifacts. |
 | [Bench bring-up](docs/bench_brinup_confluence.md) | Follow the current host setup steps and recovery guidance for a Raspberry Pi bench. |
 
+NOTE: The actual Confluence page is [here](https://siliconlabs.atlassian.net/wiki/spaces/sdx/pages/5763839688/CMS+Bench+Bring-up+Guide)
+
 ## Requirements
 
 - Python 3.10
@@ -107,7 +109,3 @@ Actual firmware builds and measurements use the CMS Client and a configured benc
 | `.fw_build/` | Generated firmware build workspace. |
 
 The main CMS entry points are `cms_client.py` (client CLI), `cmsd.py` (bench daemon), `cms_bench.py` (local bench execution), and `cms_protocol.py` (shared request and result models). `test_orchestrator.py` runs the test campaigns used by the bench.
-
-## GitHub Actions
-
-The current portable workflow is [container-portable-checks.yml](.github/workflows/container-portable-checks.yml). It builds the container, collects BLE tests, and runs an orchestrator dry run; hardware-backed measurements require a configured lab bench.
